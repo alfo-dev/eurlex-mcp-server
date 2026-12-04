@@ -200,6 +200,24 @@ then drives `release.yml`:
   YAML — this repo is **public**. Never commit instance names, IPs, server
   paths, or the registry hostname.
 
+### Dependency security fixes
+
+- **Check the chain first:** `pnpm why <pkg>` (and `--prod`). Dev-only fixes need
+  no release (npm ships only `dist/`, Docker installs `--prod`); runtime fixes
+  need a version-bump PR + `v*` tag.
+- **Regular transitive dep** whose parent range already allows the fix → no
+  override. **Range excludes the fix** → raise a floor in `pnpm.overrides`.
+  **Auto-installed peer** (e.g. vite via vitest) → `pnpm update` won't move it;
+  `pnpm add -D <pkg>@~X && pnpm remove <pkg>` re-resolves it.
+- **Keep the lockfile diff minimal:** `pnpm add` / `pnpm update` can pull
+  unrelated bumps. Clean path: `git checkout pnpm-lock.yaml`, edit
+  `package.json`, `pnpm install`; for transitive deps delete the old `pkg@ver`
+  blocks from `pnpm-lock.yaml` and run `pnpm install` again. Review the changed
+  package list before committing.
+- **Alerts blocked upstream** (parent still pins the vulnerable major): leave
+  open, no dismiss — re-check `npm view <parent>@latest dependencies` on each
+  Dependabot round.
+
 ## Hosting: Two Transports
 
 - **stdio** (`src/index.ts`): a single `McpServer`, used by local MCP clients
@@ -241,7 +259,7 @@ a Cellar 3-letter code (default `ENG`, or `EURLEX_DEFAULT_LANGUAGE` if set — s
 | `eurlex_metadata` | Structured metadata (dates, in-force, authors, legal basis, EuroVoc, directory codes) |
 | `eurlex_citations` | Citation graph — cites / cited_by / both |
 | `eurlex_by_eurovoc` | Thematic search by EuroVoc concept (label or URI) |
-| `eurlex_consolidated` | Latest in-force consolidated text (sector-3 acts) |
+| `eurlex_consolidated` | Consolidated text that applies today (sector-3 acts) |
 | `eurlex_case_law` | CJEU judgments / orders / AG opinions (sector 6) |
 | `eurlex_transposition` | National implementing measures for a directive (sector 7) |
 | `eurlex_structure` | Document outline with plain-text offsets |
@@ -279,6 +297,17 @@ Probed against the live endpoint (see dated notes in `cellarClient.ts` /
 - **OJ series letter ≠ act type**: an OJ ref like `OJ:L_202401689` encodes only
   the series (`L` = legislation) and a running number; R/L/D can't be inferred
   from it → a SPARQL lookup resolves the real CELEX.
+- **Consolidations can be dated in the future**: Cellar publishes a consolidated
+  CELEX (`0…-YYYYMMDD`) before its amendments apply (e.g. `02013L0034-20270130`,
+  seen 2026-11-24). `eurlex_consolidated` lists all versions and picks the newest
+  dated today or earlier (Brussels date); the list is cached, the date choice is
+  made per call (#85). The list is anchored on the base act via
+  `cdm:act_consolidated_consolidates_resource_legal` (which also links the acts
+  it amends, hence the prefix filter); a `REGEX` over every CELEX literal timed
+  out live on 2026-12-03.
+- **Case-number hyphens vary**: titles spell case numbers with U+002D or U+2011
+  (`C‑131/12` Google Spain vs `C-311/18` Schrems II). `eurlex_case_law` ORs the
+  hyphen variants of a `query` (`hyphenVariants`, #87).
 - **NIM titles are member-state-language only** — stored on `cdm:work_title`
   (no per-language expression title) and returned **untranslated**; the
   `language` param on `eurlex_transposition` only sets the `eurlex_url` locale.
@@ -288,4 +317,5 @@ Probed against the live endpoint (see dated notes in `cellarClient.ts` /
 - User-facing docs + tool reference: `README.md` (keep in sync with tools).
 - Contributor guide: `CONTRIBUTING.md`.
 - In-repo API/data-model notes: `docs/`.
+- Current state, open items, recent decisions: `HANDOFF.md` (dated snapshot).
 - Cellar SPARQL endpoint: <https://publications.europa.eu/webapi/rdf/sparql>
