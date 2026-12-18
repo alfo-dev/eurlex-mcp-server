@@ -32,7 +32,7 @@ Ask your AI assistant questions like:
 - **EuroVoc thesaurus search** -- find documents by EU taxonomy concepts, with automatic label fallback across all 24 languages
 - **CJEU case law** -- find judgments, orders, and Advocate General opinions by ECLI, CELEX, party/title, or the act they interpret
 - **National transposition measures (NIM)** -- list how member states transposed a given directive into national law
-- **Document outline + targeted reading** -- get an act's table of contents with plain-text offsets, then jump straight to a specific article with `eurlex_fetch`; for CJEU case law (CELEX sector 6) the outline also lists each numbered judgment paragraph as `Paragraph N`, so you can jump to a specific paragraph the same way (paragraph detection is language-independent)
+- **Document outline + targeted reading** -- get an act's table of contents with plain-text offsets, then jump straight to a specific article with `eurlex_fetch`; for CJEU case law (CELEX sector 6) the outline also lists numbered paragraphs in judgments and Advocate General opinions as `Paragraph N`, so you can jump to a specific paragraph the same way (paragraph detection is language-independent)
 - **Plain-language summaries** -- retrieve the EU's LEGISSUM summary of an act
 - **Raw SPARQL escape hatch** -- run read-only `SELECT`/`ASK` queries directly against Cellar for questions the other tools can't express
 - **Consolidated versions** -- retrieve the text that applies today of regulations, directives, and decisions, identified by CELEX ID or by doc type + year + number
@@ -43,7 +43,7 @@ Ask your AI assistant questions like:
 - **Offset-based pagination** -- `eurlex_fetch`, `eurlex_consolidated`, and `eurlex_summary` return `next_offset` so long documents can be read in successive calls
 - **All 24 official EU languages** -- request titles and full text in any official EU language (default English; configurable via `EURLEX_DEFAULT_LANGUAGE`)
 - **No API key required** -- uses the public EUR-Lex Cellar SPARQL endpoint
-- **Resilient by default** -- automatic retry with backoff on transient Cellar errors, and in-process caching of EuroVoc labels, consolidated-CELEX lookups, and metadata to cut latency on repeat requests
+- **Resilient by default** -- automatic retries with backoff on transient Cellar errors. Concurrent requests for the same cached resource share one load. Each server process caches documents and their plain text by CELEX and language for up to 10 minutes, successful ELI and OJ lookups for up to 24 hours, and also reuses EuroVoc labels, consolidation lists, metadata and notice dates.
 
 ## Quick Start
 
@@ -207,6 +207,10 @@ Searches EU legal acts by **title substring** -- a contiguous, case-insensitive 
 
 ### eurlex_fetch
 
+For `eurlex_fetch`, `eurlex_structure` and `eurlex_metadata`, pass CELEX IDs exactly as returned, including the slash in `12016E/TXT` or the underscore in a national measure such as `72022L2555AUT_202500243`. Cellar may lack full text or a translated title for a national measure.
+
+You can also paste an ELI link such as `https://eur-lex.europa.eu/eli/reg/2016/679/oj/eng`. Preserve the original capitalization of the path, including the uppercase `C` in `C/1999/202/1/oj`. The `language` parameter controls the response language.
+
 Retrieve the full text of a document, identified by **exactly one** of `celex_id`, `eli`, or `oj_ref`. Long documents are paginated: the response includes `returned_chars`, `total_chars`, and `next_offset` (pass it as the next call's `offset` to keep reading; `next_offset` is `null` once there's nothing left).
 
 | Parameter | Type | Required | Default | Description |
@@ -215,13 +219,17 @@ Retrieve the full text of a document, identified by **exactly one** of `celex_id
 | `eli` | string | no\* | -- | European Legislation Identifier, short (`reg/2016/679`) or full (`http://data.europa.eu/eli/reg/2016/679/oj`); resolved to a CELEX via Cellar. A dated ELI (`http://data.europa.eu/eli/dir/2015/2366/2025-01-17`) names a consolidated version and resolves only on an exact consolidation date |
 | `oj_ref` | string | no\* | -- | Post-2023 Official Journal reference, e.g. `"OJ:L_202401689"` (AI Act); resolved to a CELEX via Cellar |
 | `language` | string | no | `"ENG"` | Language: any of the 24 official EU languages (Cellar 3-letter code, e.g. `DEU`, `ENG`, `FRA`, `POL`, `SPA`) |
-| `format` | string | no | `"xhtml"` | Output format: `xhtml` (structured) or `plain` (tags stripped, whitespace collapsed, entities decoded) |
+| `format` | string | no | `"xhtml"` | Output format: `xhtml` (original markup) or `plain` (tags stripped, whitespace collapsed, entities decoded) |
 | `max_chars` | number | no | `20000` | Max characters returned per call (1000-50000) |
 | `offset` | number | no | `0` | Character offset into the processed document, for pagination |
 
 \* Provide exactly one of `celex_id`, `eli`, or `oj_ref`.
 
+For multipart proposals such as `52021PC0206`, the main text and annexes share one pagination sequence. In `xhtml` format the original documents follow each other, separated by a blank line. Use `plain` for offsets from `eurlex_structure`. If Cellar lists ambiguous alternatives, the error links to EUR-Lex for manual selection.
+
 ### eurlex_metadata
+
+If the requested translation is missing, the tool returns an empty `title` alongside the available metadata.
 
 Retrieve structured metadata for a document: dates (document, entry into force, application, end of validity, transposition), in-force status, authors, legal basis, EuroVoc descriptors, and directory codes. Identified by **exactly one** of `celex_id`, `eli`, or `oj_ref` (same identifier inputs as `eurlex_fetch`).
 
@@ -256,11 +264,11 @@ With `direction: "both"`, the two directions are queried and split evenly (rough
 
 ### eurlex_by_eurovoc
 
-Find documents by EuroVoc thesaurus concept (label or URI).
+Find documents by EuroVoc thesaurus concept. Both HTTP and HTTPS concept URIs work. Each CELEX counts once toward the limit, even when an act has multiple resource types.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `concept` | string | yes | -- | EuroVoc concept: label (e.g. `"artificial intelligence"`) or URI (e.g. `"http://eurovoc.europa.eu/4424"`) |
+| `concept` | string | yes | -- | EuroVoc concept: label (e.g. `"artificial intelligence"`) or URI (e.g. `"https://eurovoc.europa.eu/3030"`) |
 | `resource_type` | string | no | `"any"` | Document type filter (same values as `eurlex_search`) |
 | `language` | string | no | `"ENG"` | Language: any of the 24 official EU languages (Cellar 3-letter code, e.g. `DEU`, `ENG`, `FRA`, `POL`, `SPA`) |
 | `limit` | number | no | `10` | Max results (1-50) |
@@ -286,6 +294,8 @@ Retrieve the consolidated version of a regulation, directive, or decision that a
 ### eurlex_case_law
 
 Search Court of Justice of the EU case law -- judgments, orders, and Advocate General opinions of the Court of Justice and the General Court. Provide **at least one** of `query`, `celex_id`, `ecli`, or `related_celex` (they may be combined). Each result gives `celex`, `ecli`, `title`, `date`, `type`, and `eurlex_url`. For case law prefer this tool over `eurlex_search`: it understands ECLIs and act-to-case-law relations.
+
+Standalone citations such as `Rs. C–594/2012` and `C 594/12` also work when a joined case requires a title search. The `date_from` and `date_to` filters include both calendar days.
 
 With `related_celex`, `provision` narrows the results to one article, paragraph, point or recital of that act, e.g. all rulings on Art. 17 GDPR. It reads Cellar's provision tags on both the "interprets" and the "cites" link, so it also finds rulings that only cite the provision. Each hit then carries `provision_match`: `relevance` (`subject` = tagged as interpreting the provision or citing it in paragraph 1, where the Court states what the case concerns; `discussed` = cited in two or more paragraphs; `mentioned` = one paragraph), `relations`, the matched Cellar `provisions` codes (e.g. `A17P1LD` = Art. 17(1)(d)), and the ruling's `citing_paragraphs` (usable with `eurlex_structure`'s `Paragraph N` offsets). Results are sorted by relevance, then number of citing paragraphs, then date; `total_matched` counts all matching rulings before `limit`, and `truncated` flags a hit row cap. Codes from `provisions` can be passed back as `provision`. The tags are incomplete: rulings from about the last six months carry none yet, some are tagged at article level only, and Treaty/Charter articles carry none -- query without `provision` for completeness.
 
@@ -318,7 +328,7 @@ List the national implementing measures (NIMs) EU member states enacted to trans
 
 ### eurlex_structure
 
-Return the outline (table of contents) of an act -- its chapters, sections, articles, and annexes -- each with a character `offset` into the document's **plain** text. Use it as a map for targeted reading: read an article's `offset`, then call `eurlex_fetch(celex_id, format:"plain", offset, max_chars)` to jump straight to that article. Pass the **same** `language` to the follow-up fetch and keep `format:"plain"` -- offsets are language- and plain-text-specific. They are also specific to the text of that CELEX: offsets from the original act (`"32016R0679"`) do **not** fit the consolidated text, which differs (it usually omits the recitals and merges in amendments). To outline the consolidated text, pass its consolidated CELEX (`"02016R0679-20160504"`, the `consolidated_celex` from `eurlex_consolidated`); those offsets fit `eurlex_fetch` with that CELEX and `eurlex_consolidated` for the same version. Heading recognition covers English, German, and French. For case-law documents (CELEX sector 6, e.g. CJEU judgments) the outline additionally lists each numbered judgment paragraph as `"Paragraph N"` (level 4); numbered-paragraph detection is language-independent (it keys on the paragraph number, not heading words), so you can get the offset of e.g. paragraph 72 of a judgment and jump `eurlex_fetch` straight to it. Each outline entry has `level` (1=part/title/annex, 2=chapter, 3=section, 4=article/paragraph), `label` (e.g. `"Article 5"`, `"Paragraph 72"`), `title`, and `offset`; `total_headings` is the full count and the list is capped at 300 for very large acts (`truncated=true`).
+Return the outline (table of contents) of an act -- its chapters, sections, articles, and annexes -- each with a character `offset` into the document's **plain** text. Use it as a map for targeted reading: read an article's `offset`, then call `eurlex_fetch(celex_id, format:"plain", offset, max_chars)` to jump straight to that article. Pass the **same** `language` to the follow-up fetch and keep `format:"plain"` -- offsets are language- and plain-text-specific. They are also specific to the text of that CELEX: offsets from the original act (`"32016R0679"`) do **not** fit the consolidated text, which differs (it usually omits the recitals and merges in amendments). To outline the consolidated text, pass its consolidated CELEX (`"02016R0679-20160504"`, the `consolidated_celex` from `eurlex_consolidated`); those offsets fit `eurlex_fetch` with that CELEX and `eurlex_consolidated` for the same version. Heading recognition covers English, German, and French. For case-law documents (CELEX sector 6, e.g. CJEU judgments) the outline additionally lists numbered paragraphs in judgments and Advocate General opinions as `"Paragraph N"` (level 4); numbered-paragraph detection is language-independent (it keys on the paragraph number, not heading words), so you can get the offset of e.g. paragraph 72 of a judgment and jump `eurlex_fetch` straight to it. Each outline entry has `level` (1=part/title/annex, 2=chapter, 3=section, 4=article/paragraph), `label` (e.g. `"Article 5"`, `"Paragraph 72"`), `title`, and `offset`; `total_headings` is the full count and the list is capped at 300 for very large acts (`truncated=true`).
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
@@ -396,6 +406,9 @@ pnpm build
 | `pnpm test` | Run unit tests |
 | `pnpm test:watch` | Run tests in watch mode |
 | `pnpm test:integration` | Run integration tests (hits real API) |
+| `pnpm test:audit` | Run the weekly regression checks against live Cellar data |
+| `pnpm benchmark` | Run the [offline cache benchmark](tests/integration/cacheBenchmark.md) |
+| `pnpm benchmark:live` | Run the same workflows once against Cellar |
 | `pnpm start` | Start production server |
 
 ### Testing
@@ -405,6 +418,11 @@ pnpm test              # unit tests
 pnpm test:integration  # integration tests (hits real API)
 pnpm test:integration tests/integration/effectDates.integration.test.ts  # one file — no "--"
 ```
+
+The [Cellar live audit](.github/workflows/cellar-audit.yml) runs every Tuesday at
+05:17 UTC and can also be started from GitHub Actions. It checks all twelve tools,
+including whether outline offsets lead to the right text and whether date filters
+preserve the expected judgments. Pull request checks run offline.
 
 ## Limitations
 
