@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { describe, it, expect } from 'vitest'
-import { stripHtml, processContent, parseOutline } from '../src/utils.js'
+import { stripHtml, sliceContent, parseOutline } from '../src/utils.js'
 
 // Abridged REAL OJ XHTML fixtures (see the provenance comment inside each file).
 // GDPR separates "Article 5" with an ASCII space; the AI Act uses U+00A0 — the
@@ -16,25 +16,26 @@ const GDPR = readFixture('gdpr-32016R0679-abridged')
 const norm = (s: string) => s.replace(/\u00A0/g, ' ')
 
 describe('parseOutline() — offset↔fetch coupling (THE invariant)', () => {
-  // This is the non-negotiable proof: an outline offset, fed to the SAME slicing
-  // pipeline eurlex_fetch uses (processContent(raw,'plain',…)), lands exactly on
-  // the heading it names — not on a cross-reference to it.
-  it('CP1 – AI Act: the "Article 5" offset makes processContent(plain) start at the Article 5 heading', () => {
-    const { entries } = parseOutline(stripHtml(AIACT))
+  // The parser and sliceContent use the same plain rendition. The handler
+  // tests in cellarClient.cache.test.ts cover the complete cache-to-page path.
+  it('CP1 – AI Act: the "Article 5" offset makes sliceContent start at the Article 5 heading', () => {
+    const plain = stripHtml(AIACT)
+    const { entries } = parseOutline(plain)
     const art5 = entries.find((e) => e.label === 'Article 5')
     expect(art5).toBeDefined()
 
-    const fetched = processContent(AIACT, 'plain', 300, art5!.offset)
+    const fetched = sliceContent(plain, 300, art5!.offset)
     // Begins with the heading, immediately followed by its own title.
     expect(norm(fetched.content)).toMatch(/^Article 5\s+Prohibited AI practices/)
   })
 
   it('CP2 – GDPR (ASCII-space separator): the "Article 5" offset lands on the Article 5 heading', () => {
-    const { entries } = parseOutline(stripHtml(GDPR))
+    const plain = stripHtml(GDPR)
+    const { entries } = parseOutline(plain)
     const art5 = entries.find((e) => e.label === 'Article 5')
     expect(art5).toBeDefined()
 
-    const fetched = processContent(GDPR, 'plain', 300, art5!.offset)
+    const fetched = sliceContent(plain, 300, art5!.offset)
     expect(norm(fetched.content)).toMatch(/^Article 5\s+Principles relating to processing/)
   })
 
@@ -43,9 +44,8 @@ describe('parseOutline() — offset↔fetch coupling (THE invariant)', () => {
     const { entries } = parseOutline(plain)
     expect(entries.length).toBeGreaterThan(0)
     for (const e of entries) {
-      // slice() on the processed text == processContent(...).content for a big window.
-      expect(norm(plain.slice(e.offset))).toContain(e.label)
-      expect(norm(plain.slice(e.offset)).startsWith(e.label)).toBe(true)
+      const page = sliceContent(plain, 300, e.offset)
+      expect(norm(page.content).startsWith(e.label)).toBe(true)
     }
   })
 })
@@ -100,6 +100,24 @@ describe('parseOutline() — casing variant (GDPR fixture: title-case "Section 1
 })
 
 describe('parseOutline() — variant / older structure (synthetic plain text)', () => {
+  it('recovers article boundaries and offsets in single-line directives (#113)', () => {
+    const plain = stripHtml(
+      '<p>Pr&eacute;ambule</p><p></p><p>Article 1 </p><p>Object of the Directive</p><p> Article 2</p><p>Definitions</p>',
+    )
+    const { entries } = parseOutline(plain)
+    expect(entries.map((e) => [e.label, e.title])).toEqual([
+      ['Article 1', 'Object of the Directive'],
+      ['Article 2', 'Definitions'],
+    ])
+    for (const e of entries) expect(plain.startsWith(e.label, e.offset)).toBe(true)
+  })
+
+  it('recognizes inserted articles, French designators and suffixed annexes only on whole lines', () => {
+    const labels = ['Article premier', 'Article 3 bis', 'Article 19aa', 'Artikel 10aa', 'ANNEX Ia']
+    const plain = [...labels, 'Article 3 bis applies.', 'Article 19abc', 'ANNEX Invalid'].join('\n')
+    expect(parseOutline(plain).entries.map((e) => e.label)).toEqual(labels)
+  })
+
   it('OV1 – detects TITLE, roman/numeric CHAPTER, lowercase-French "article", an annex with no number, and a letter-suffixed article', () => {
     const plain = [
       'PART I',
@@ -253,6 +271,15 @@ describe('parseOutline() — CJEU numbered paragraphs (case law)', () => {
     '',
     'By its first question, the referring court asks Y.',
   ].join('\n')
+
+  it('preserves definition-list paragraph markers after legacy judgment headings', () => {
+    const plain = stripHtml(
+      '<h3>Judgment</h3><br><br><p></p>\n   <dt>1\n   <dd></dd>\n   </dt>First' +
+        '\n<p></p><b><br>Costs</b><p></p>\n   <dt>2\n   <dd></dd>\n   </dt>Last',
+    )
+    const { entries } = parseOutline(plain, 300, { numberedParagraphs: true })
+    expect(entries.map((e) => e.label)).toEqual(['Paragraph 1', 'Paragraph 2'])
+  })
 
   it('PP1 – with { numberedParagraphs: true } detects the numbered paragraphs', () => {
     const { entries } = parseOutline(plain, 300, { numberedParagraphs: true })
