@@ -1,3 +1,4 @@
+import { stripHtml } from '../src/utils.js'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import type { StructureResult } from '../src/types.js'
 
@@ -27,7 +28,7 @@ const XHTML =
 beforeEach(() => {
   vi.clearAllMocks()
   mockResolveCelexId.mockImplementation(async (i: { celex_id?: string }) => i.celex_id ?? '32024R1689')
-  mockFetchDocument.mockResolvedValue(XHTML)
+  mockFetchDocument.mockResolvedValue(stripHtml(XHTML))
 })
 
 const parse = (r: { content: { text: string }[] }) => JSON.parse(r.content[0].text) as StructureResult
@@ -65,7 +66,7 @@ describe('handleEurlexStructure()', () => {
 
   it('ST3 – forwards the language to fetchDocument', async () => {
     await handleEurlexStructure({ celex_id: '32024R1689', language: 'DEU' })
-    expect(mockFetchDocument).toHaveBeenCalledWith('32024R1689', 'DEU')
+    expect(mockFetchDocument).toHaveBeenCalledWith('32024R1689', 'DEU', 'plain')
   })
 
   it('ST4 – rejects when more than one identifier is provided (XOR)', async () => {
@@ -86,7 +87,7 @@ describe('handleEurlexStructure()', () => {
   })
 
   it('ST6 – structureless document: empty outline with an explanatory note, not an error', async () => {
-    mockFetchDocument.mockResolvedValueOnce('<html><body><p>A short unstructured decision.</p></body></html>')
+    mockFetchDocument.mockResolvedValueOnce('A short unstructured decision.')
 
     const res = await handleEurlexStructure({ celex_id: '32024D0001', language: 'ENG' })
 
@@ -107,7 +108,7 @@ describe('handleEurlexStructure()', () => {
     }
     lines.push('</body></html>')
     const html = lines.join('\n')
-    mockFetchDocument.mockResolvedValueOnce(html)
+    mockFetchDocument.mockResolvedValueOnce(stripHtml(html))
 
     const res = await handleEurlexStructure({ celex_id: '32024R1689', language: 'ENG' })
 
@@ -128,11 +129,44 @@ describe('handleEurlexStructure()', () => {
     expect(res.content[0].text).toContain('Document not found')
   })
 
-  // A CJEU judgment renders each numbered paragraph as a bare number on its own
-  // <p>, separated by blank lines. stripHtml only strips tags + collapses
-  // whitespace (it does NOT insert newlines for block elements), so the source
-  // must carry explicit \n\n between the <p> elements for the numbers to end up
-  // blank-line-surrounded in the stripped text.
+  it.each(['62012CC0131', '62024TC0312', '62024CP0312'])(
+    'outlines standalone and inline AG paragraphs in %s (#112)',
+    async (celex_id) => {
+      const plain = stripHtml(
+        '<p>Opinion &sect; &#x1f600;</p>\r\n\r\n<p>1.</p>\r\n\r\n<p>Introduction</p>' +
+          '\n\n2025\n\n<p>1. A list item</p><p>1.2. A subheading</p><p>9. A quotation</p>' +
+          '<p> 2.\u00a0\u00a0Like any employer</p><p>3.14 is a decimal</p><p>3. Conclusion</p>',
+      )
+      mockFetchDocument.mockResolvedValueOnce(plain)
+      const out = parse(await handleEurlexStructure({ celex_id, language: 'ENG' }))
+      expect(out.outline.map((e) => e.label)).toEqual(['Paragraph 1', 'Paragraph 2', 'Paragraph 3'])
+      expect(plain.slice(out.outline[1].offset)).toMatch(/^2\.\s+Like any employer/)
+      expect(plain.slice(out.outline[2].offset)).toBe('3. Conclusion')
+    },
+  )
+
+  it('skips numbered contents and subheadings before standalone AG markers', async () => {
+    const plain = stripHtml(
+      '<p>1. First topic</p><p>2. Second topic</p><p>Introduction</p>' +
+        '<p>1.</p><p>First paragraph</p><p>2. Subheading</p><p>2.</p><p>Second paragraph</p>',
+    )
+    mockFetchDocument.mockResolvedValueOnce(plain)
+    const out = parse(await handleEurlexStructure({ celex_id: '62018CC0311', language: 'ENG' }))
+    expect(out.outline.map((e) => e.offset)).toEqual([
+      plain.indexOf('1.\nFirst paragraph'),
+      plain.indexOf('2.\nSecond paragraph'),
+    ])
+  })
+
+  it('keeps dotted lists out of CRLF judgment outlines (#112)', async () => {
+    const plain = stripHtml('Judgment\r\n\r\n 1\r\n\r\nFirst\r\n\r\n1.\r\n\r\n2. List')
+    mockFetchDocument.mockResolvedValueOnce(plain)
+    const out = parse(await handleEurlexStructure({ celex_id: '62012CJ0131', language: 'ENG' }))
+    expect(out.outline.map((e) => e.label)).toEqual(['Paragraph 1'])
+    expect(plain.slice(out.outline[0].offset)).toMatch(/^1\n\nFirst/)
+  })
+
+  // Judgments have bare-number markers surrounded by blank lines.
   const CASELAW_XHTML =
     '<html><body>\n' +
     '<p>The Court gives the following judgment.</p>\n\n' +
@@ -144,7 +178,7 @@ describe('handleEurlexStructure()', () => {
 
   it('ST8 – case-law CELEX (sector 6) surfaces numbered paragraphs', async () => {
     mockResolveCelexId.mockResolvedValueOnce('62017CJ0573')
-    mockFetchDocument.mockResolvedValueOnce(CASELAW_XHTML)
+    mockFetchDocument.mockResolvedValueOnce(stripHtml(CASELAW_XHTML))
 
     const res = await handleEurlexStructure({ celex_id: '62017CJ0573', language: 'ENG' })
 
@@ -155,7 +189,7 @@ describe('handleEurlexStructure()', () => {
 
   it('ST9 – gating: the SAME fixture with a sector-3 CELEX yields no paragraphs', async () => {
     mockResolveCelexId.mockResolvedValueOnce('32024R1689')
-    mockFetchDocument.mockResolvedValueOnce(CASELAW_XHTML)
+    mockFetchDocument.mockResolvedValueOnce(stripHtml(CASELAW_XHTML))
 
     const res = await handleEurlexStructure({ celex_id: '32024R1689', language: 'ENG' })
 
@@ -168,7 +202,7 @@ describe('handleEurlexStructure()', () => {
   it('ST10 – empty case-law outline: note mentions numbered paragraphs, not heading words', async () => {
     mockResolveCelexId.mockResolvedValueOnce('62017CO0999')
     mockFetchDocument.mockResolvedValueOnce(
-      '<html><body><p>A very short order with no numbered paragraphs.</p></body></html>',
+      'A very short order with no numbered paragraphs.',
     )
 
     const res = await handleEurlexStructure({ celex_id: '62017CO0999', language: 'ENG' })
@@ -194,12 +228,12 @@ describe('handleEurlexStructure() – consolidated CELEX (issue #86)', () => {
     '</body></html>'
 
   it('ST-CX1 – outlines a consolidated CELEX and echoes it for the follow-up fetch', async () => {
-    mockFetchDocument.mockResolvedValueOnce(CONSOLIDATED_XHTML)
+    mockFetchDocument.mockResolvedValueOnce(stripHtml(CONSOLIDATED_XHTML))
 
     const result = await handleEurlexStructure({ celex_id: '02015L2366-20250117', language: 'ENG' })
     const out = result.structuredContent as StructureResult
 
-    expect(mockFetchDocument).toHaveBeenCalledWith('02015L2366-20250117', 'ENG')
+    expect(mockFetchDocument).toHaveBeenCalledWith('02015L2366-20250117', 'ENG', 'plain')
     expect(out.celex_id).toBe('02015L2366-20250117')
     expect(out.source_url).toContain('/celex/02015L2366-20250117')
     expect(out.outline.map((e) => e.label)).toEqual(['TITLE I', 'Article 1', 'Article 5a'])
