@@ -515,4 +515,40 @@ describe('CellarClient – Metadata', () => {
       expect(mockFetch).toHaveBeenCalledTimes(1)
     })
   })
+
+  it('keeps untranslated works but prefers a sibling with a translated title', async () => {
+    const query = client.buildMetadataQuery('62021CJ0667', 'ENG')
+    expect(query).toMatch(
+      /OPTIONAL\s*\{\s*\?expr cdm:expression_belongs_to_work \?work\s*\.[^}]*language\/ENG>[^}]*expression_title \?titleRaw[^}]*\}/,
+    )
+    const dateDoc = { value: '2023-12-21' }
+    const bindings = [{ dateDoc }, { title: { value: 'Translated judgment' }, dateDoc }]
+    mockFetch.mockResolvedValueOnce(Response.json({ results: { bindings } }))
+    expect((await client.metadataQuery('62021CJ0667', 'ENG')).title).toBe('Translated judgment')
+  })
+
+  it.each(['1', 'true'])('prefers the indexed work when two siblings have a title (do_not_index=%s)', async (flag) => {
+    const sparse = { title: { value: 'Duplicate' }, doNotIndex: { value: flag } }
+    const indexed = { title: { value: 'Proposal' }, dateEnd: { value: '1989-06-20' } }
+    mockFetch.mockResolvedValueOnce(Response.json({ results: { bindings: [sparse, indexed] } }))
+    const result = await client.metadataQuery('51989PC0094', 'ENG')
+    expect(result.title).toBe('Proposal')
+    expect(result.date_end_of_validity).toBe('1989-06-20')
+    expect(mockFetch.mock.calls[0][1].body).toContain('cdm:do_not_index')
+  })
+
+  it('prefers the requested translation even when only the untranslated work is indexed', async () => {
+    const bindings = [
+      { dateDoc: { value: '2023-12-21' } },
+      { title: { value: 'Translated judgment' }, doNotIndex: { value: '1' } },
+    ]
+    mockFetch.mockResolvedValueOnce(Response.json({ results: { bindings } }))
+    expect((await client.metadataQuery('62021CJ0667', 'ENG')).title).toBe('Translated judgment')
+  })
+
+  it('retains a lone work even if Cellar marks it do_not_index', async () => {
+    const bindings = [{ title: { value: 'Only work' }, doNotIndex: { value: '1' } }]
+    mockFetch.mockResolvedValueOnce(Response.json({ results: { bindings } }))
+    expect((await client.metadataQuery('51989PC0094', 'ENG')).title).toBe('Only work')
+  })
 })
