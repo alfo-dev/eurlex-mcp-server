@@ -17,7 +17,7 @@ export const metadataSchema = z
       .min(1)
       .optional()
       .describe(
-        'European Legislation Identifier (ELI), short or full form, e.g. "reg/2016/679" or "http://data.europa.eu/eli/reg/2016/679/oj" (GDPR). Resolved to a CELEX ID via Cellar. Provide exactly one of celex_id, eli, or oj_ref.',
+        'European Legislation Identifier (ELI), including EUR-Lex /eli/ links, e.g. "reg/2016/679" or "http://data.europa.eu/eli/reg/2016/679/oj" (GDPR). Resolved to a CELEX ID via Cellar. Provide exactly one of celex_id, eli, or oj_ref.',
       ),
     oj_ref: z
       .string()
@@ -29,6 +29,12 @@ export const metadataSchema = z
     language: LANGUAGE_ENUM.default(DEFAULT_LANGUAGE).describe(
       'Language of the title and EuroVoc labels, as a Cellar 3-letter code (any of the 24 official EU languages, e.g. DEU, ENG, FRA, POL, SPA)',
     ),
+    include_case_references: z
+      .boolean()
+      .default(false)
+      .describe(
+        'For judgments, include national decision references and the first 20 literature entries with the total number recorded by Cellar.',
+      ),
   })
   .strict();
 
@@ -56,6 +62,25 @@ export const metadataInputSchema = metadataSchema.superRefine((data, ctx) => {
   }
 });
 
+const judgmentSchema = z.object({
+  procedure_languages: z
+    .array(z.string())
+    .describe('Languages of the case as Cellar codes, independent of the requested title language'),
+  advocates_general: z.array(z.string()),
+  opinion_celex_ids: z
+    .array(z.string())
+    .describe('CELEX IDs of Advocate General opinions for eurlex_fetch'),
+  judges_rapporteur: z.array(z.string()),
+  court_formations: z.array(z.string()).describe('Cellar court formation codes'),
+  national_decisions: z
+    .array(z.string())
+    .optional()
+    .describe('National decision references and notes with the original Cellar markers'),
+  literature: z.array(z.string()).optional(),
+  literature_total: z.number().int().optional(),
+  literature_truncated: z.boolean().optional(),
+});
+
 export const effectDateSchema = z.object({
   date: z.string().describe('ISO date'),
   type: z
@@ -78,7 +103,7 @@ export const effectDateSchema = z.object({
  */
 export const metadataOutputSchema = z.object({
   celex_id: z.string(),
-  title: z.string(),
+  title: z.string().describe('Title in the requested language, or "" if unavailable'),
   date_document: z.string().nullable().describe('ISO date, or null when absent'),
   date_entry_into_force: z
     .string()
@@ -110,5 +135,11 @@ export const metadataOutputSchema = z.object({
     .array(z.string())
     .describe('Directory-code entries as "{code}: {label}", or the bare code when unlabelled'),
   legal_basis: z.array(z.string()).describe('CELEX IDs of the acts this act is based on'),
+  case_details: judgmentSchema
+    .nullable()
+    .optional()
+    .describe(
+      'Judgments only. Null if the lookup failed. Empty lists mean no data recorded by Cellar.',
+    ),
   eurlex_url: z.string(),
 });
