@@ -10,14 +10,14 @@ export const structureSchema = z
       .regex(DOCUMENT_CELEX_REGEX)
       .optional()
       .describe(
-        'CELEX identifier, e.g. "32024R1689" (AI Act), or the CELEX of a consolidated version, e.g. "02016R0679-20160504" (the consolidated_celex returned by eurlex_consolidated). Provide exactly one of celex_id, eli, or oj_ref.',
+        'CELEX identifier, e.g. "32024R1689" (AI Act), "E2007C0660" (EFTA), "62024TJ0414_EXT" (General Court extract), or the CELEX of a consolidated version, e.g. "02016R0679-20160504" (the consolidated_celex returned by eurlex_consolidated). Provide exactly one of celex_id, eli, or oj_ref.',
       ),
     eli: z
       .string()
       .min(1)
       .optional()
       .describe(
-        'European Legislation Identifier (ELI), short or full form, e.g. "reg/2016/679" or "http://data.europa.eu/eli/reg/2016/679/oj" (GDPR). A dated ELI such as "http://data.europa.eu/eli/dir/2015/2366/2025-01-17" names a consolidated version and resolves only when the date is exactly that version\'s consolidation date. Resolved to a CELEX ID via Cellar. Provide exactly one of celex_id, eli, or oj_ref.',
+        'European Legislation Identifier (ELI), including EUR-Lex /eli/ links, e.g. "reg/2016/679" or "http://data.europa.eu/eli/reg/2016/679/oj" (GDPR). A dated ELI such as "http://data.europa.eu/eli/dir/2015/2366/2025-01-17" names a consolidated version and resolves only when the date is exactly that version\'s consolidation date. Resolved to a CELEX ID via Cellar. Provide exactly one of celex_id, eli, or oj_ref.',
       ),
     oj_ref: z
       .string()
@@ -82,5 +82,5 @@ export const structureOutputSchema = z.object({
   note: z
     .string()
     .optional()
-    .describe('Present only when no headings were found or the outline was truncated'),
+    .describe('Flags a known extract, missing headings or paragraphs, or truncation'),
 });

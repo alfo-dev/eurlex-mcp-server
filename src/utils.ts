@@ -1,16 +1,9 @@
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { decodeHTMLStrict } from 'entities';
 
-/** HTML entity decodings applied after tag stripping. `&amp;` must run last so
- * an already-literal sequence like `&amp;lt;` (representing the text `&lt;`)
- * is not double-decoded into `<`. */
-const ENTITY_REPLACEMENTS: [RegExp, string][] = [
-  [/&nbsp;|&#160;/gi, ' '],
-  [/&lt;/gi, '<'],
-  [/&gt;/gi, '>'],
-  [/&quot;/gi, '"'],
-  [/&#39;|&apos;/gi, "'"],
-  [/&amp;/gi, '&'],
-];
+// A single line of legacy HTML can hold a whole directive (#112). Keep block
+// boundaries without splitting inline markup inside a name or an article label.
+const BLOCK_TAG = /^<\/?(?:p|div|hr|h[1-6]|li|dt|dd|tr|th|td|table|section|article)(?=[\s/>])/i;
 
 /** Tag-stripping passes applied by {@link stripTags}. End tags match through
  * `\b[^>]*>` — a browser treats `</script` (or `</style`) followed by
@@ -19,7 +12,6 @@ const ENTITY_REPLACEMENTS: [RegExp, string][] = [
 const TAG_STRIPPERS: RegExp[] = [
   /<script\b[^>]*>[\s\S]*?<\/script\b[^>]*>/gi,
   /<style\b[^>]*>[\s\S]*?<\/style\b[^>]*>/gi,
-  /<[^>]*>/g,
 ];
 
 /**
@@ -29,16 +21,36 @@ const TAG_STRIPPERS: RegExp[] = [
  * js/incomplete-multi-character-sanitization).
  */
 function stripTags(html: string): string {
-  let text = html;
+  // Reserve CR for block boundaries so source newlines remain distinguishable.
+  const source = html.replace(/\r\n?/g, '\n');
+  let text = source;
   for (;;) {
     const before = text;
     for (const re of TAG_STRIPPERS) text = text.replace(re, '');
-    if (text === before) return text;
+    text = text.replace(/<[^>]*>/g, (tag) => {
+      // Protect explicit breaks and legacy paragraph numbers (<dt>) from
+      // folding. The block cleanup below drops the CR but keeps the LF.
+      if (/^<(?:br|dt)(?=[\s/>])/i.test(tag)) return '\r\n';
+      return BLOCK_TAG.test(tag) ? '\r' : '';
+    });
+    if (text === before) break;
   }
+  // Fold source wraps only between text on both sides, after inline tags
+  // are gone. Keep unmarked plain text and the blank lines around judgment
+  // numbers at block boundaries intact (#123).
+  if (text !== source) text = text.replace(/(\S)[ \t]*\n[ \t\n]*(?=\S)/g, '$1 ');
+
+  // Adjacent blocks need just one break, and none at an existing line edge.
+  // Multiline anchors also treat CR as a line edge, so collapse adjacent CRs first.
+  return text
+    .replace(/^[ \t]+(?=\r)/gm, '')
+    .replace(/\r[ \t\r]*/g, '\r')
+    .replace(/^\r|\r$/gm, '')
+    .replace(/\r/g, '\n');
 }
 
 /**
- * Converts HTML/XHTML into compact plain text: strips tags, decodes common
+ * Converts HTML/XHTML into compact plain text: strips tags, decodes HTML
  * entities, collapses runs of horizontal whitespace, trims trailing
  * whitespace per line, and collapses 3+ consecutive newlines to 2.
  *
@@ -47,14 +59,10 @@ function stripTags(html: string): string {
  * biggest token saving for `plain` format output.
  */
 export function stripHtml(content: string): string {
-  let text = stripTags(content);
-
-  for (const [pattern, replacement] of ENTITY_REPLACEMENTS) {
-    text = text.replace(pattern, replacement);
-  }
-
-  return text
-    .replace(/[ \t]+/g, ' ')
+  // Decode once, after stripping, so &amp;lt; remains literal &lt; (#113).
+  return decodeHTMLStrict(stripTags(content))
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t\u00A0]+/g, ' ')
     .replace(/[ \t]+$/gm, '')
     .replace(/\n{3,}/g, '\n\n');
 }
@@ -152,7 +160,11 @@ export function processContent(
   maxChars: number,
   offset = 0,
 ): ProcessedContent {
-  const processed = format === 'plain' ? stripHtml(raw) : raw;
+  return sliceContent(format === 'plain' ? stripHtml(raw) : raw, maxChars, offset);
+}
+
+/** Slice an already formatted rendition. Never strip or decode cached plain text again. */
+export function sliceContent(processed: string, maxChars: number, offset = 0): ProcessedContent {
   const total_chars = processed.length;
   const content = processed.slice(offset, offset + maxChars);
   const returned_chars = content.length;
@@ -166,7 +178,7 @@ export interface OutlineEntry {
   /**
    * Nesting-depth hint derived from the heading kind:
    * 1 = part / title / annex (top-level divisions), 2 = chapter, 3 = section,
-   * 4 = article (or a numbered CJEU judgment paragraph, in case law). Not a
+   * 4 = article (or a numbered case-law paragraph). Not a
    * strict tree — a compact ordering cue for rendering.
    */
   level: number;
@@ -175,12 +187,9 @@ export interface OutlineEntry {
   /** The heading's subtitle (the following non-empty line), or '' when there is none. */
   title: string;
   /**
-   * 0-based character offset of the label's first character WITHIN the processed
-   * plain text — i.e. within `stripHtml(raw)`, which is exactly the string
-   * `processContent(raw, 'plain', …)` slices. So `eurlex_fetch(celex, format:
-   * 'plain', offset)` starts reading precisely at this heading. This coupling is
-   * correct by construction: the parser measures offsets in the same string the
-   * fetch tool slices.
+   * Zero-based position of the heading in the plain rendition returned by
+   * `fetchDocument(…, 'plain')`. Passing it to `eurlex_fetch` for the same
+   * CELEX, language and plain format starts the page at this heading.
    */
   offset: number;
 }
@@ -197,19 +206,10 @@ export interface Outline {
 /**
  * Whitespace inside/around a heading line. EUR-Lex OJ markup separates a label
  * from its designator with either an ASCII space (e.g. GDPR "Article 5") or a
- * literal U+00A0 no-break space (e.g. AI Act renders "Article 5" with U+00A0) — stripHtml
- * collapses neither U+00A0 (its `[ \t]+` collapse is ASCII-only). Both must be
- * accepted everywhere a heading is matched.
+ * literal U+00A0 no-break space (AI Act). Accept both even on unnormalized input.
  */
 const HWS = ' \\t\\u00A0';
 const ROMAN = '[IVXLCDM]+';
-
-/**
- * A CJEU numbered-paragraph line: a whole line that is nothing but a 1–4 digit
- * number (optionally leading whitespace). Group 1 = leading whitespace, group 2
- * = the number — mirroring the heading rules' capture convention.
- */
-const NUMBERED_PARAGRAPH_RE = new RegExp(`^([${HWS}]*)(\\d{1,4})[${HWS}]*$`);
 
 /**
  * Ordered heading rules. Each matches a WHOLE plain-text line — the line must be
@@ -260,13 +260,13 @@ const HEADING_RULES: HeadingRule[] = [
   {
     level: 4,
     re: new RegExp(
-      `^([${HWS}]*)(ARTICLE|Article|article|ARTIKEL|Artikel)[${HWS}]+(\\d+[a-z]?)[${HWS}]*$`,
+      `^([${HWS}]*)(ARTICLE|Article|article|ARTIKEL|Artikel)[${HWS}]+(\\d+[a-z]{0,2}|\\d+[${HWS}]+(?:bis|ter|quater)|premier)[${HWS}]*$`,
     ),
   },
   {
     level: 1,
     re: new RegExp(
-      `^([${HWS}]*)(ANNEX|Annex|ANHANG|Anhang|ANNEXE|Annexe)(?:[${HWS}]+(${ROMAN}|\\d+|[A-Z]))?[${HWS}]*$`,
+      `^([${HWS}]*)(ANNEX|Annex|ANHANG|Anhang|ANNEXE|Annexe)(?:[${HWS}]+(${ROMAN}[a-z]?|\\d+[a-z]?|[A-Z]))?[${HWS}]*$`,
     ),
   },
 ];
@@ -284,32 +284,104 @@ function matchHeading(line: string): MatchedHeading | null {
     const m = re.exec(line);
     if (!m) continue;
     const [, lead, keyword, designator] = m;
-    const label = designator ? `${keyword} ${designator}` : keyword;
+    const label = designator ? `${keyword} ${designator.replace(/\s+/g, ' ')}` : keyword;
     return { level, label, labelStart: lead.length };
   }
   return null;
 }
 
+interface ParagraphMarker {
+  number: number;
+  line: number;
+  labelStart: number;
+}
+
+// Headnotes can use the same style and numbering as the judgment (#132).
+// Find the length going forwards, then pick the latest matching sequence
+// going backwards. A short list after the body cannot displace the body.
+function latestSequence(markers: ParagraphMarker[]): ParagraphMarker[] {
+  let end = 0;
+  for (const { number } of markers) {
+    if (number === end + 1) end++;
+  }
+  const result: ParagraphMarker[] = [];
+  for (let i = markers.length - 1; i >= 0; i--) {
+    if (markers[i].number !== end) continue;
+    result.push(markers[i]);
+    end--;
+  }
+  return result.reverse();
+}
+
 /**
- * Recognizes a CJEU numbered judgment paragraph: a line that is ONLY a 1–4 digit
- * number whose previous AND next line are both blank (empty after trim). CJEU
- * judgments number their paragraphs as bare-number lines set off by blank lines;
- * the blank-line adjacency is the false-positive guard against numbers that
- * appear mid-text (e.g. a numbered list item flush against surrounding prose).
- * A document edge (no previous / no next line) counts as blank. Only enabled for
- * case law — the caller gates on CELEX sector 6.
+ * Prefer the next consecutive number over intervening table cells (62000CJ0003)
+ * or quotations (Kadi). If it never occurs, accept a gap: published extracts
+ * may omit entire sections. Index the last occurrence to keep this linear.
  */
-function matchNumberedParagraph(
-  lines: string[],
-  i: number,
-): { number: string; labelStart: number } | null {
-  const m = NUMBERED_PARAGRAPH_RE.exec(lines[i]);
-  if (!m) return null;
-  const prevBlank = i === 0 || lines[i - 1].trim() === '';
-  const nextBlank = i === lines.length - 1 || lines[i + 1].trim() === '';
-  if (!prevBlank || !nextBlank) return null;
-  const [, lead, number] = m;
-  return { number, labelStart: lead.length };
+function paragraphSequence(markers: ParagraphMarker[], inline: boolean): ParagraphMarker[] {
+  const last = new Map(markers.map(({ number, line }) => [number, line]));
+  const result: ParagraphMarker[] = [];
+  let previous = 0;
+  let consecutive = false;
+  for (const [i, marker] of markers.entries()) {
+    const { number, line } = marker;
+    if (number <= previous) continue;
+    if (inline && !previous) {
+      // When an extract starts above 1, require a pair to establish its start.
+      const next = markers[i + 1]?.number;
+      if (next !== number + 1 && (number !== 1 || next === 1)) continue;
+    } else if (number > previous + 1 && (last.get(previous + 1) ?? -1) > line) {
+      continue;
+    }
+    if (previous && number === previous + 1) consecutive = true;
+    result.push(marker);
+    previous = number;
+  }
+  return inline && !consecutive ? [] : result;
+}
+
+/** Competing layouts must stay separate: a summary or list can also start at 1. */
+function paragraphMarkers(lines: string[], opinion: boolean): Map<number, ParagraphMarker> {
+  const bare: ParagraphMarker[] = [];
+  const inline: ParagraphMarker[] = [];
+  const dotted: ParagraphMarker[] = [];
+  const brackets: ParagraphMarker[] = [];
+  const standalone = new Map<number, number>();
+  for (const [i, line] of lines.entries()) {
+    const match = /^(\s*)([1-9]\d{0,3})(?!\d)(.*)$/u.exec(line);
+    if (!match) continue;
+    const number = Number(match[2]);
+    const marker = { number, line: i, labelStart: match[1].length };
+    const rest = match[3];
+    if (!rest.trim()) {
+      if (!lines[i - 1]?.trim() && !lines[i + 1]?.trim()) bare.push(marker);
+    } else if (/^\s*[\p{L}\p{N}\p{Pi}\p{Ps}'"§]/u.test(rest)) {
+      // A date like "29 December 2014 (*1)" can precede paragraph 30.
+      if (number <= 31 && /^\s+\p{L}+\s+\d{4}(?:\s*\(.*\))?$/u.test(rest)) continue;
+      // Legacy judgments include both "1 By order" and "1BY ORDER".
+      inline.push(marker);
+    } else if (opinion && /^\s*\.(?:\s|$)/.test(rest)) {
+      dotted.push(marker);
+      if (rest.trim() === '.' && !standalone.has(number)) standalone.set(number, i);
+    } else if (opinion && /^\)\s/.test(rest)) {
+      brackets.push(marker);
+    }
+  }
+
+  // Prefer standalone "N." to the contents (#112), unless these markers
+  // belong to a short list after the actual opinion (62002CC0385).
+  const preferred = dotted.filter(({ number, line }) => (standalone.get(number) ?? line) === line);
+  const prefix = latestSequence(inline);
+  const start = prefix.length > 1 ? inline.indexOf(prefix[0]) : 0;
+  const layouts = [
+    latestSequence(preferred),
+    latestSequence(dotted),
+    paragraphSequence(bare, false),
+    paragraphSequence(inline.slice(start), true),
+    paragraphSequence(brackets, true),
+  ];
+  const best = layouts.reduce((a, b) => (a.length >= b.length ? a : b));
+  return new Map(best.map((marker) => [marker.line, marker]));
 }
 
 /**
@@ -333,13 +405,39 @@ function subtitleAfter(lines: string[], i: number): string {
 }
 
 /**
- * Extracts a document outline (chapters, sections, articles, annexes, …) from
- * ALREADY-PROCESSED plain text — the output of `stripHtml`, i.e. the exact string
- * `processContent(raw, 'plain', …)` slices. Heading offsets are therefore
- * positions the `eurlex_fetch` plain-text pagination can be steered to directly
- * (see OutlineEntry.offset). Detection is regex-on-plain-text (not XHTML-class
- * mapping) precisely so offsets are correct by construction rather than mapped
- * across the strip pipeline's entity-decode / whitespace-collapse steps.
+ * A quoted ruling can repeat an entire run of numbers (62016CJ0611). Cellar
+ * anchors only the ruling's own paragraphs. Mark the digits before stripping
+ * tags and verify that stripping produced the exact text served by fetch.
+ */
+function anchoredParagraphs(raw: string, plain: string): Map<number, ParagraphMarker> | undefined {
+  // Legacy C01 paragraphs use named anchors. S01 headnotes repeat their names.
+  // Read the displayed number: in 62021TJ0360, point1 is paragraph 2.
+  const tagged = raw
+    .replace(/(<p\b[^>]*\sid="point([1-9]\d{0,3})"[^>]*>\s*)(?=\2(?!\d))/gi, '$1\uE000')
+    .replace(
+      /(<p class="C01Point(?:numerote)?AltN">\s*<a name="point\d+">)(?=[1-9]\d{0,3}(?!\d))/gi,
+      '$1\uE000',
+    );
+  if (tagged === raw) return;
+  const marked = stripHtml(tagged);
+  if (marked.replaceAll('\uE000', '') !== plain) return;
+  const points = new Map<number, ParagraphMarker>();
+  let previous = 0;
+  for (const [line, text] of marked.split('\n').entries()) {
+    const match = /^(\s*)\uE000(\d+)/.exec(text);
+    if (!match) continue;
+    const number = Number(match[2]);
+    if (number <= previous) return;
+    points.set(line, { line, number, labelStart: match[1].length });
+    previous = number;
+  }
+  return points.size ? points : undefined;
+}
+
+/**
+ * Extracts headings from the plain text that `eurlex_fetch` passes to
+ * `sliceContent`. Measure offsets after entity decoding and whitespace
+ * normalization so they point directly into the cached plain rendition.
  *
  * `maxEntries` caps the returned list (the outline stays compact for huge acts);
  * `total` still reports the full count and `truncated` flags the cap.
@@ -347,9 +445,16 @@ function subtitleAfter(lines: string[], i: number): string {
 export function parseOutline(
   plainText: string,
   maxEntries = 300,
-  opts: { numberedParagraphs?: boolean } = {},
+  opts: { numberedParagraphs?: boolean | 'opinion'; raw?: string } = {},
 ): Outline {
   const lines = plainText.split('\n');
+  let markers: Map<number, ParagraphMarker> | undefined;
+  if (opts.numberedParagraphs) {
+    // Quotes can outnumber the real paragraphs in an extract. Never fill
+    // gaps in an anchored outline with numbers inferred from the text.
+    markers = opts.raw ? anchoredParagraphs(opts.raw, plainText) : undefined;
+    markers ??= paragraphMarkers(lines, opts.numberedParagraphs === 'opinion');
+  }
   const entries: OutlineEntry[] = [];
   let offset = 0;
   for (let i = 0; i < lines.length; i++) {
@@ -363,8 +468,8 @@ export function parseOutline(
         title: subtitleAfter(lines, i),
         offset: offset + h.labelStart,
       });
-    } else if (opts.numberedParagraphs) {
-      const p = matchNumberedParagraph(lines, i);
+    } else {
+      const p = markers?.get(i);
       if (p) {
         entries.push({
           level: 4,

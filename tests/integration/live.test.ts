@@ -20,7 +20,13 @@ const TIMEOUT = 60_000 // 60 seconds per test (Cellar SPARQL can be slow)
 describe('Phase 5 – Live Validation', () => {
   // V1: SPARQL Endpoint erreichbar (POST) → HTTP 200, JSON response
   it('V1: SPARQL endpoint is reachable and returns results', async () => {
-    const { results } = await client.sparqlQuery('Datenschutz-Grundverordnung', { limit: 1 })
+    // Bound the live title scan to the act’s year and match the query language.
+    const { results } = await client.sparqlQuery('Datenschutz-Grundverordnung', {
+      language: 'DEU',
+      date_from: '2016-01-01',
+      date_to: '2016-12-31',
+      limit: 1,
+    })
     expect(Array.isArray(results)).toBe(true)
     expect(results.length).toBeGreaterThanOrEqual(1)
 
@@ -35,6 +41,9 @@ describe('Phase 5 – Live Validation', () => {
   it('V2: AI Act is findable via title search (CELEX 32024R1689)', async () => {
     const { results } = await client.sparqlQuery('künstliche Intelligenz', {
       language: 'DEU',
+      resource_type: 'REG',
+      date_from: '2024-06-13',
+      date_to: '2024-06-13',
       limit: 50,
     })
 
@@ -46,6 +55,8 @@ describe('Phase 5 – Live Validation', () => {
   it('V3: DSGVO is findable via title search (CELEX 32016R0679)', async () => {
     const { results } = await client.sparqlQuery('Datenschutz-Grundverordnung', {
       language: 'DEU',
+      date_from: '2016-01-01',
+      date_to: '2016-12-31',
       limit: 50,
     })
 
@@ -191,8 +202,8 @@ describe('Phase 5 – Live Validation', () => {
   // concept label with the DEU default language. Before the cross-language
   // fallback, resolveEurovocLabel filtered "data protection" to German labels
   // only and silently returned 0 results ("concept doesn't exist"-looking, but
-  // really just a language mismatch). With the fallback, attempt 2 (no LANG
-  // filter) resolves the same eurovoc/4038 concept the English label matches.
+  // really just a language mismatch). With the fallback, the last attempt (no LANG
+  // filter) resolves the same eurovoc/5181 concept the English label matches.
   it('EV-FALLBACK-LIVE-1: eurlex_by_eurovoc with an English label and the DEU default finds results', async () => {
     const res = await handleEurlexByEurovoc({
       concept: 'data protection',
@@ -450,7 +461,7 @@ describe('Phase 5 – Live Validation', () => {
 
     // Second number of joined cases C-293/12 & C-594/12: VALUES misses, title scan finds 62012CJ0293.
     const joined = await client.caseLawQuery({
-      query: 'C-594/12',
+      query: 'Rs. C–594/2012',
       court: 'any',
       type: 'JUDG',
       language: 'ENG',

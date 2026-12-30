@@ -11,7 +11,9 @@ const { mockFetchDocument, mockResolveCelexId } = vi.hoisted(() => ({
 vi.mock('../src/services/cellarClient.js', () => ({
   CellarClient: vi.fn(),
   sharedCellarClient: {
-    fetchDocument: mockFetchDocument,
+    fetchDocumentWithSource: async (celexId: string, ...args: unknown[]) => ({
+      celexId, content: await mockFetchDocument(celexId, ...args),
+    }),
     // Default: behave like the real dispatch for a celex_id (verbatim), so the
     // existing celex_id-based tests need no per-test setup. eli/oj_ref tests
     // override this to a resolved CELEX.
@@ -119,10 +121,9 @@ describe('handleEurlexFetch()', () => {
     expect(parsed.next_offset).toBe(1000)
   })
 
-  it('T20b – plain format strips script and style tags completely', async () => {
-    mockFetchDocument.mockResolvedValueOnce(
-      '<html><script>if (a > b) { alert("x") }</script><p>Hello</p><style>.foo > .bar { color: red }</style></html>'
-    )
+  it('requests plain text and preserves literal angle brackets and entities', async () => {
+    const text = 'Compare <example> &amp; other text'
+    mockFetchDocument.mockResolvedValueOnce(text)
     const result = await handleEurlexFetch({
       celex_id: '32024R1689',
       language: 'DEU',
@@ -130,31 +131,8 @@ describe('handleEurlexFetch()', () => {
       max_chars: 20000,
       offset: 0,
     })
-    const parsed = JSON.parse(result.content[0].text)
-    expect(parsed.content).not.toContain('alert')
-    expect(parsed.content).not.toContain('color')
-    expect(parsed.content).toContain('Hello')
-  })
-
-  it('T20 – plain format removes XHTML tags', async () => {
-    mockFetchDocument.mockResolvedValueOnce(
-      '<div><p>Artikel 1: Gegenstand</p></div>'
-    )
-
-    const result = await handleEurlexFetch({
-      celex_id: '32024R1689',
-      language: 'DEU',
-      format: 'plain',
-      max_chars: 20000,
-      offset: 0,
-    })
-
-    expect(result.content).toHaveLength(1)
-    expect(result.content[0].type).toBe('text')
-
-    const parsed = JSON.parse(result.content[0].text)
-    expect(parsed.content).not.toContain('<div>')
-    expect(parsed.content).toContain('Artikel 1')
+    expect(mockFetchDocument).toHaveBeenCalledWith('32024R1689', 'DEU', 'plain')
+    expect(result.structuredContent?.content).toBe(text)
   })
 
   it('T21 – offset paginates into the middle of the document', async () => {
@@ -256,7 +234,7 @@ describe('handleEurlexFetch()', () => {
   // -------------------------------------------------------------------------
   it('T-ELI – resolves an eli input to a CELEX, then fetches and reports it', async () => {
     mockResolveCelexId.mockResolvedValueOnce('32016R0679')
-    mockFetchDocument.mockResolvedValueOnce('<p>GDPR text</p>')
+    mockFetchDocument.mockResolvedValueOnce('GDPR text')
 
     const result = await handleEurlexFetch({
       eli: 'reg/2016/679',
@@ -269,7 +247,7 @@ describe('handleEurlexFetch()', () => {
     expect(mockResolveCelexId).toHaveBeenCalledWith(
       expect.objectContaining({ eli: 'reg/2016/679' })
     )
-    expect(mockFetchDocument).toHaveBeenCalledWith('32016R0679', 'ENG')
+    expect(mockFetchDocument).toHaveBeenCalledWith('32016R0679', 'ENG', 'plain')
     const parsed = JSON.parse(result.content[0].text)
     expect(parsed.celex_id).toBe('32016R0679')
     expect(parsed.source_url).toBe(`${CELLAR_REST_BASE}/32016R0679`)
@@ -277,7 +255,7 @@ describe('handleEurlexFetch()', () => {
 
   it('T-OJ – resolves an oj_ref input to a CELEX, then fetches and reports it', async () => {
     mockResolveCelexId.mockResolvedValueOnce('32024R1689')
-    mockFetchDocument.mockResolvedValueOnce('<p>AI Act text</p>')
+    mockFetchDocument.mockResolvedValueOnce('AI Act text')
 
     const result = await handleEurlexFetch({
       oj_ref: 'OJ:L_202401689',
@@ -287,7 +265,7 @@ describe('handleEurlexFetch()', () => {
       offset: 0,
     })
 
-    expect(mockFetchDocument).toHaveBeenCalledWith('32024R1689', 'ENG')
+    expect(mockFetchDocument).toHaveBeenCalledWith('32024R1689', 'ENG', 'plain')
     const parsed = JSON.parse(result.content[0].text)
     expect(parsed.celex_id).toBe('32024R1689')
   })
@@ -341,7 +319,7 @@ describe('handleEurlexFetch()', () => {
 
 describe('handleEurlexFetch() – consolidated versions (issue #86)', () => {
   it('FT-CX1 – fetches a consolidated CELEX verbatim from Cellar REST', async () => {
-    mockFetchDocument.mockResolvedValueOnce('<p>Consolidated</p>')
+    mockFetchDocument.mockResolvedValueOnce('Consolidated')
 
     const result = await handleEurlexFetch({
       celex_id: '02016R0679-20160504',
@@ -352,14 +330,14 @@ describe('handleEurlexFetch() – consolidated versions (issue #86)', () => {
     })
 
     const out = result.structuredContent as FetchResult
-    expect(mockFetchDocument).toHaveBeenCalledWith('02016R0679-20160504', 'ENG')
+    expect(mockFetchDocument).toHaveBeenCalledWith('02016R0679-20160504', 'ENG', 'plain')
     expect(out.celex_id).toBe('02016R0679-20160504')
     expect(out.source_url).toBe(`${CELLAR_REST_BASE}/02016R0679-20160504`)
   })
 
   it('FT-CX2 – a dated ELI is resolved and its consolidated CELEX fetched', async () => {
     mockResolveCelexId.mockResolvedValueOnce('02015L2366-20250117')
-    mockFetchDocument.mockResolvedValueOnce('<p>PSD2</p>')
+    mockFetchDocument.mockResolvedValueOnce('PSD2')
 
     const result = await handleEurlexFetch({
       eli: 'http://data.europa.eu/eli/dir/2015/2366/2025-01-17',
@@ -369,7 +347,7 @@ describe('handleEurlexFetch() – consolidated versions (issue #86)', () => {
       offset: 0,
     })
 
-    expect(mockFetchDocument).toHaveBeenCalledWith('02015L2366-20250117', 'ENG')
+    expect(mockFetchDocument).toHaveBeenCalledWith('02015L2366-20250117', 'ENG', 'plain')
     expect((result.structuredContent as FetchResult).celex_id).toBe('02015L2366-20250117')
   })
 })
