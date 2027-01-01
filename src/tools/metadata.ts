@@ -6,6 +6,7 @@ import {
   metadataInputSchema,
   metadataOutputSchema,
 } from '../schemas/metadataSchema.js';
+import { runOptionalQuery, runWithSignal } from '../services/cancellation.js';
 import { sharedCellarClient } from '../services/cellarClient.js';
 import { mergeEffectDates } from '../services/effectDates.js';
 import type { MetadataResult, ToolResult } from '../types.js';
@@ -16,11 +17,9 @@ export async function handleEurlexMetadata(input: {
   eli?: string;
   oj_ref?: string;
   language: string;
+  include_case_references?: boolean;
 }): Promise<ToolResult<MetadataResult>> {
   try {
-    // `server.tool(metadataSchema.shape)` registers only the per-field shape; the
-    // "exactly one of celex_id/eli/oj_ref" XOR is an object-level refinement that
-    // gets stripped there. Re-parse against the refined schema so it is enforced.
     const parsed = metadataInputSchema.parse(input);
 
     // Resolve whichever identifier was given to a CELEX ID (celex_id passes
@@ -38,17 +37,28 @@ export async function handleEurlexMetadata(input: {
     }
 
     // SPARQL (2–10 s) and the REST notice (~0.5 s) run in parallel; the notice
-    // is optional — on failure the SPARQL result stands (dates typed 'unknown')
-    // and one stderr line records why.
-    const [base, typedDates] = await Promise.all([
-      sharedCellarClient.metadataQuery(celexId, parsed.language),
-      sharedCellarClient.effectDatesQuery(celexId).catch((error: unknown) => {
+    // and case details are optional — on failure or timeout the SPARQL result
+    // stands (dates typed 'unknown') and one stderr line records why.
+    const baseQuery = sharedCellarClient.metadataQuery(celexId, parsed.language);
+    const optional = <T>(label: string, query: () => Promise<T>): Promise<T | null> =>
+      runOptionalQuery(baseQuery, query).catch((error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);
-        console.error(`eurlex_metadata: Cellar notice unavailable for ${celexId} — ${message}`);
+        console.error(`eurlex_metadata: ${label} unavailable for ${celexId} — ${message}`);
         return null;
-      }),
+      });
+    const [base, typedDates, details] = await Promise.all([
+      baseQuery,
+      optional('Cellar notice', () => sharedCellarClient.effectDatesQuery(celexId)),
+      // Fetch details in parallel for judgments and Opinions of the Court.
+      /^6\d{4}(?:[CTF]J|CV)/.test(celexId)
+        ? optional('Case details', () =>
+            sharedCellarClient.judgmentQuery(celexId, parsed.include_case_references),
+          )
+        : undefined,
     ]);
     const result = mergeEffectDates(base, typedDates);
+    // Some CV identifiers refer to orders, e.g. 62015CV0002(02).
+    if (details !== undefined && base.resource_type !== 'ORDER') result.case_details = details;
     return {
       content: [{ type: 'text' as const, text: JSON.stringify(result) }],
       structuredContent: result,
@@ -63,8 +73,9 @@ export function registerMetadataTool(server: McpServer): void {
     'eurlex_metadata',
     {
       description:
-        'Fetches metadata for an EU legal act: dates (document, entry into force, application, end of validity, transposition), in-force status, authors, legal basis (CELEX IDs of the acts it is based on), EuroVoc descriptors, and directory codes. date_entry_into_force and date_application are distinct (e.g. the GDPR entered into force on 2016-05-24 but applies from 2018-05-25); dates_effect lists every effect date with its type. Identify the act by celex_id (e.g. "32024R1689"), by eli (e.g. "reg/2016/679" or a full ELI URL), or by oj_ref (post-2023 Official Journal reference, e.g. "OJ:L_202401689") — provide exactly one.',
-      inputSchema: metadataSchema.shape,
+        'Fetches metadata for EU acts and case law. For judgments and Opinions of the Court, case_details gives procedure languages, Advocates General, opinion or view CELEX IDs, judges-rapporteur and court formations. Set include_case_references=true for national decisions and up to 20 literature entries with a total. Missing references mean Cellar has no record and do not rule out other sources. ' +
+        'Includes dates (document, entry into force, application, end of validity, transposition), in-force status, authors, legal basis, EuroVoc descriptors and directory codes. date_entry_into_force and date_application are distinct. dates_effect lists every effect date with its type. dates_transposition lists all recorded deadlines. dates_end_of_validity retains concrete dates even when the act has open-ended validity. The title is empty if unavailable in the requested language. Provide exactly one of celex_id (e.g. "62000CJ0112"), eli (e.g. "reg/2016/679" or a full ELI URL) or oj_ref (e.g. "OJ:L_202401689").',
+      inputSchema: metadataSchema,
       outputSchema: metadataOutputSchema.shape,
       annotations: {
         title: 'Get EU legal act metadata',
@@ -74,6 +85,7 @@ export function registerMetadataTool(server: McpServer): void {
         openWorldHint: true,
       },
     },
-    async (params) => toCallToolResult(await handleEurlexMetadata(params)),
+    async (params, { signal }) =>
+      toCallToolResult(await runWithSignal(signal, () => handleEurlexMetadata(params))),
   );
 }

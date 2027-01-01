@@ -2,6 +2,35 @@ import { describe, it, expect } from 'vitest'
 import { stripHtml, toolError, processContent } from '../src/utils.js'
 
 describe('stripHtml()', () => {
+  it('decodes named, decimal and hex references once, after stripping tags (#113)', () => {
+    const raw = '<p>&Ouml; &uuml; &szlig; &sect; &hellip; &#8211; &#x2500; &#x1F600; &#039;</p>'
+    expect(stripHtml(raw)).toBe("Ö ü ß § … – ─ 😀 '")
+    expect(stripHtml('&amp;uuml; &#38;lt; &unknown; &lt;b&gt; AT&T &notable')).toBe(
+      '&uuml; &lt; &unknown; <b> AT&T &notable',
+    )
+    expect(processContent(raw, 'xhtml', 1000).content).toBe(raw)
+  })
+
+  it('normalizes CRLF, lone CR and encoded line breaks before compacting blank lines', () => {
+    expect(stripHtml('A\r\n\r\n \r\nB\rC&#13;&#10;D')).toBe('A\n\nB\nC\nD')
+  })
+
+  it('joins source wraps in running text but keeps explicit and block breaks (#123)', () => {
+    const raw = '<p>Innsbruck Higher Regional\n         Court</p>' +
+      '<p>One \r\n\t<b>two</b>\rthree<br/>four\n \n five</p>'
+    const plain = 'Innsbruck Higher Regional Court\nOne two three\nfour five'
+    expect(processContent(raw, 'plain', 1000).content).toBe(plain)
+    expect(processContent(raw, 'xhtml', 1000).content).toBe(raw)
+    expect(stripHtml(plain)).toBe(plain)
+  })
+
+  it('separates adjacent blocks in legacy HTML while keeping inline text together', () => {
+    const raw = '<DIV><h2>Title</h2> <p class="a">Sch<b>mid</b>berger<br/>line</p></DIV><p>End</p>'
+    expect(stripHtml(raw)).toBe('Title\nSchmidberger\nline\nEnd')
+    expect(stripHtml('  <p>First</p>\n   <p>Second</p>')).toBe('First\nSecond')
+    expect(stripHtml('<table><tr><td>A</td><td>B</td></tr></table>')).toBe('A\nB')
+  })
+
   it('removes script and style tags with their content', () => {
     const input = '<html><script>if (a > b) { alert("x") }</script><p>Hello</p><style>.foo { color: red }</style></html>'
     const result = stripHtml(input)
@@ -86,6 +115,131 @@ describe('stripHtml()', () => {
   it('is idempotent', () => {
     const once = stripHtml('<p>Hi <b>there</b></p><script>x</script>')
     expect(stripHtml(once)).toBe(once)
+  })
+})
+
+describe('stripHtml() — numeric powers (audit 2026-12-30, A01)', () => {
+  const sup = (n: string) => `<span class="oj-super">${n}</span>`
+
+  it.each([
+    // 32024R1689 Article 51(2), 32017R1151, 32010L0075, 62020TJ0480
+    [`<p>greater than 10${sup('25')}.</p>`, 'greater than 10^25.'],
+    [`<p>(#.10${sup('11')}/km)</p>`, '(#.10^11/km)'],
+    [`<p>F = A + Bv + Cv${sup('2')}</p>`, 'F = A + Bv + Cv^2'],
+    [`<p>F = A + Bv + <i>C</i><i>v</i>${sup('2')}</p>`, 'F = A + Bv + Cv^2'],
+    [`<p>F = A + Bv&nbsp;+&nbsp;Cv${sup('2')}</p>`, 'F = A + Bv + Cv^2'],
+    [`<p>F = A + Bv\n+ Cv${sup('2')}</p>`, 'F = A + Bv + Cv^2'],
+    [`<p>F = A + Bv +\nCv${sup('2')}</p>`, 'F = A + Bv + Cv^2'],
+    [`<p>Bv +&nbsp;Cv${sup('2')}</p>`, 'Bv + Cv^2'],
+    [`<p>1.5m/sec${sup('2')}</p>`, '1.5m/sec^2'],
+    [`<p>6 m${sup('2')}/sec${sup('3')}</p>`, '6 m^2/sec^3'],
+    [`<p>458 × 10${sup('6')} (empirical</p>`, '458 × 10^6 (empirical'],
+    [`<p>30 mg/Nm${sup('3')}</p>`, '30 mg/Nm^3'],
+    ['<p>20 km<span class="coj-super">2</span>, which</p>', '20 km^2, which'],
+    [`<p>3 000 min${sup('–1')} and 5 m${sup('– 1')}</p>`, '3 000 min^–1 and 5 m^– 1'],
+    ['<p>10<sup>-6</sup> 10<SUP>&minus;6</SUP> 10<sup>+3</sup></p>', '10^-6 10^−6 10^+3'],
+    ['<p>10<sup> <i>25</i> </sup></p>', '10^25'],
+    ['<p>10<sup>2</sup>(<a href="#eq2">2</a>)</p>', '10^2(2)'],
+    ['<p>10<SUP>2</SUP>(<A HREF="#Footnote1" NAME="Footref1">1</A>)</p>', '10^2(1)'],
+    ['<p>10<SUP>2</SUP>(<A HREF="#Footnote2" NAME="Footref2">2</A>)</p>', '10^2(2)'],
+    ['1.2000<SUP>2</SUP>(<A HREF="#Footnote2">2</A>)', '1.2000^2(2)'],
+    ['1,2000<SUP>2</SUP>(<A HREF="#Footnote2">2</A>)', '1,2000^2(2)'],
+    ['x = 2000<SUP>2</SUP>(<A HREF="#Footnote2">2</A>)', 'x = 2000^2(2)'],
+    ['<p><i>10</i><span class="superscript">25</span> <b>m</b><span class="super">3</span></p>', '10^25 m^3'],
+    ['<p>&micro;m<sup>2</sup></p>', 'µm^2'],
+    // Signed powers in the English text of 32008R0440.
+    ['<p>Jmol<sup>-1</sup></p>', 'Jmol^-1'],
+    ['<p>μScm<sup>-1</sup></p>', 'μScm^-1'],
+    ['<p>day<sup>-1</sup></p>', 'day^-1'],
+    ['<p>day<sup>&#x2212;1</sup></p>', 'day^−1'],
+    ['<p>m.sec<sup>-2</sup></p>', 'm.sec^-2'],
+    ['<p>(time)<sup>-1</sup></p>', '(time)^-1'],
+    ['<p>μg· ml<sup>-1</sup></p>', 'μg· ml^-1'],
+  ])('keeps the exponent apart from its base: %s', (raw, plain) => {
+    expect(stripHtml(raw)).toBe(plain)
+    expect(stripHtml(plain)).toBe(plain)
+    expect(processContent(raw, 'xhtml', 1000).content).toBe(raw)
+  })
+
+  it.each([
+    ['plain numbers', '<p>Regulation (EU) No 1025/2012</p>', 'Regulation (EU) No 1025/2012'],
+    ['subscripts', '<p>CO<span class="oj-sub">2</span> H<sub>2</sub>O 10<sub>2</sub></p>', 'CO2 H2O 102'],
+    ['ordinals', `<p>1${sup('er')} 10<sup>th</sup> n${sup('o')} 45</p>`, '1er 10th no 45'],
+    [
+      'bracketed notes',
+      `<p>Council <a href="#ntr1">(<span class="oj-super oj-note-tag">1</span>)</a> 2012 (${sup('2')})</p>`,
+      'Council (1) 2012 (2)',
+    ],
+    ['linked notes after a number', '<p>of 2012<a href="#n1"><sup>1</sup></a></p>', 'of 20121'],
+    ['note tags after a number', '<p>2012<span class="oj-super oj-note-tag">1</span></p>', '20121'],
+    ['notes after a word', `<p>Bi-fuel${sup('3')}</p>`, 'Bi-fuel3'],
+    ['notes after an abbreviation in prose', `<p>See EU${sup('2')} law.</p>`, 'See EU2 law.'],
+    ['notes after a region code', `<p>Region = EU${sup('2')}</p>`, 'Region = EU2'],
+    ['notes after a hyphenated word', `<p>A = value for non-EU${sup('2')}</p>`, 'A = value for non-EU2'],
+    ['notes after a formula', `<p>F = A + Cv<a href="#n2">${sup('2')}</a></p>`, 'F = A + Cv2'],
+    ['a note after a temperature (32008R0440)', '<p>2°C<sup>4</sup></p>', '2°C4'],
+    ['leading marks', `<p>${sup('1')} Note</p><p>10</p><p>${sup('2')} Note</p>`, '1 Note\n10\n2 Note'],
+    ['fractions', '<p>3<sup>1</sup>/<sub>2</sub></p>', '31/2'],
+  ])('leaves %s unchanged', (_name, raw, plain) => {
+    expect(stripHtml(raw)).toBe(plain)
+  })
+
+  it('renders the repeated footnote after a date once (62008CC0203 DEU)', () => {
+    const raw = '<P class="C36Centre">vom 17. Dezember 2009<SUP>1</SUP>' +
+      '(<A HREF="#Footnote1" NAME="Footref1">1</A>)\n      </P>'
+    expect(stripHtml(raw)).toMatch(/^vom 17\. Dezember 2009\s?\(1\)\s*$/)
+  })
+
+  it('renders the repeated footnote after a spaced date once (62005CC0250 ENG)', () => {
+    const raw = '<P class="C36Centre">delivered on 8 June 2006 <SUP>1</SUP>' +
+      '(<A HREF="#Footnote1" NAME="Footref1">1</A>)</P>'
+    expect(stripHtml(raw)).toBe('delivered on 8 June 2006 (1)')
+  })
+
+  it.each([
+    ['9. M&auml;rz 2006', '9. März 2006(1)'], // 62004CC0346 DEU
+    ['9&#951;&#962; Μαρτίου 2006&nbsp;', '9ης Μαρτίου 2006 (1)'], // 62004CC0346 ELL
+    ['1<SUP>er</SUP> mars 2007&nbsp;', '1er mars 2007 (1)'],
+    ['1&deg; marzo 2007&nbsp;', '1° marzo 2007 (1)'], // 62005CC0222 ITA
+    ['1&ordm; marzo 2007&nbsp;', '1º marzo 2007 (1)'], // 62005CC0363 ITA
+    ['17 ta&#8217; Di&#267;embru 2009&nbsp;', '17 ta’ Diċembru 2009 (1)'], // 62008CC0203 MLT
+    ['1 ta&#8217; Marzu 2007', '1 ta’ Marzu 2007(1)'], // 62005CC0363 MLT
+    ["1 ta' Marzu 2007", "1 ta' Marzu 2007(1)"],
+    ['14 декември 2006 година', '14 декември 2006 година(1)'], // 62005CC0305 BUL
+    ['8&nbsp;June&nbsp;2006', '8 June 2006(1)'],
+    ['8 June 2006&nbsp;', '8 June 2006 (1)'],
+    ['9.&#160;M&#xE4;rz 2006', '9. März 2006(1)'],
+    ['&amp;lt; 9. M&auml;rz 2006', '&lt; 9. März 2006(1)'],
+    // 62008CC0203 SPA, FIN, HUN and LAV
+    ['17 de diciembre de 2009&nbsp;', '17 de diciembre de 2009 (1)'],
+    ['17 p&auml;iv&auml;n&auml; joulukuuta 2009 ', '17 päivänä joulukuuta 2009 (1)'],
+    ['2009. december 17.', '2009. december 17.(1)'],
+    // 62005CC0222 and 62005CC0363 HUN write the first day as "1‑je".
+    ['2007. m&aacute;rcius 1&#8209;je', '2007. március 1‑je(1)'],
+    ['2007. március 1‑jén', '2007. március 1‑jén(1)'],
+    ['2007. m&aacute;rcius 1&#8209;kg', '2007. március 1‑kg^1(1)'],
+    ['2007 m. kovo 1 d.', '2007 m. kovo 1 d.(1)'],
+    ['1 marca 2007 r.', '1 marca 2007 r.(1)'],
+    ['2009.&nbsp;gada 17.&nbsp;decembr&#299;&nbsp;', '2009. gada 17. decembrī (1)'],
+    ['9 &times; 2006', '9 × 2006^1(1)'],
+    ['9&nbsp;x&nbsp;2006', '9 x 2006^1(1)'],
+    ['10 divided by 2000', '10 divided by 2000^1(1)'],
+  ])('distinguishes date notes from powers after decoding %s', (before, plain) => {
+    const note = '<SUP>1</SUP>(<A HREF="#Footnote1" NAME="Footref1">1</A>)'
+    expect(stripHtml(before + note)).toBe(plain)
+  })
+
+  it.each(['10 times 2000', '10 mal 2000', '5 Meter 2000', '12 values 2000'])(
+    'keeps the exponent before a matching footnote when %s is not a date',
+    (before) => {
+      const powerAndNote = '<SUP>2</SUP>(<A HREF="#Footnote2">2</A>)'
+      expect(stripHtml(before + powerAndNote)).toBe(`${before}^2(2)`)
+    },
+  )
+
+  it('never makes the text longer than its markup (cache size estimate)', () => {
+    const raw = '10<sup>2</sup>'
+    expect(stripHtml(raw).length).toBeLessThanOrEqual(raw.length)
   })
 })
 

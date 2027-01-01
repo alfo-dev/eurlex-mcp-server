@@ -31,6 +31,9 @@ export const MAX_CHARS_MIN = 1000;
 export const MAX_CHARS_DEFAULT = 20000;
 export const MAX_CHARS_LIMIT = 50000;
 export const REQUEST_TIMEOUT_MS = 30000;
+// Wait this long for a notice, case details or the NIM count, or until the
+// base query answers if that takes longer. MCP clients give up after 60s by default.
+export const OPTIONAL_QUERY_TIMEOUT_MS = 15000;
 export const SESSION_TTL_MS = 30 * 60 * 1000;
 
 // Retry policy for Cellar SPARQL/REST calls: retry on network errors, timeouts,
@@ -40,30 +43,33 @@ export const SESSION_TTL_MS = 30 * 60 * 1000;
 export const RETRY_DELAYS_MS = [500, 1500] as const;
 export const MAX_RETRIES = RETRY_DELAYS_MS.length;
 
-// {4,30} — supports parenthesized corrigenda suffixes, e.g. 32023D2454(02)
-export const CELEX_REGEX = /^\d[A-Z0-9()]{4,30}$/;
+// Permit separators only in treaty texts (12016E/TXT) and national measures
+// (72022L2555AUT_202500243). Ordinary IDs include corrigenda such as 32023D2454(02).
+// EFTA IDs may have both a sequence number and a corrigendum, e.g. E2009C0326(01)R(01).
+const CELEX =
+  /\d[A-Z0-9()]{4,30}|1\d{4}[A-Z]\/TXT|7\d{4}[A-Z]\d{4}[A-Z]{3}_\d{1,17}|E\d{4}[A-Z]\d{4,5}(?:\(\d{2}\))?(?:R(?:\(\d{2}\))?)?/;
+export const CELEX_REGEX = new RegExp(`^(?:${CELEX.source})$`);
 
-// CELEX_REGEX, or the CELEX of a consolidated version: sector 0 plus a
-// "-YYYYMMDD" suffix, e.g. "02016R0679-20160504" (issue #86). Only the tools
-// that read a document's text (eurlex_fetch, eurlex_structure) accept it;
-// Cellar serves a consolidated version through the same REST path as any
-// other CELEX. The hyphen and digits are safe in that URI path segment.
-export const DOCUMENT_CELEX_REGEX = /^(?:\d[A-Z0-9()]{4,30}|0[A-Z0-9()]{4,30}-\d{8})$/;
+// Only fetch and structure accept dated consolidations and General Court extracts.
+const GENERAL_COURT_CASE = /6\d{4}T[JO]\d{4}(?:\(\d{2}\))?/;
+export const EXTRACT_BASE_REGEX = new RegExp(`^${GENERAL_COURT_CASE.source}$`);
+export const DOCUMENT_CELEX_REGEX = new RegExp(
+  `^(?:${CELEX.source}|0[A-Z0-9()]{4,30}-\\d{8}|${GENERAL_COURT_CASE.source}_EXT)$`,
+);
 
-// In-memory TTL caches on CellarClient (Task 6). Expiry is checked on read
-// only — no background timers. Errors are never cached; legitimate "not
-// found" (null) results ARE cached, since re-querying Cellar for the same
-// non-existent lookup within the TTL window would be wasted work.
+// In-memory caches expire on read. EuroVoc and notice lookups cache a
+// legitimate null result. Unresolved ELI/OJ lookups return undefined to
+// getOrLoad, so a later request can try again. Errors are never cached.
+export const DOCUMENT_CACHE_TTL_MS = 10 * 60 * 1000;
+export const DOCUMENT_CACHE_MAX_ENTRIES = 20;
+export const DOCUMENT_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+export const IDENTIFIER_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+export const IDENTIFIER_CACHE_MAX_ENTRIES = 500;
 export const EUROVOC_LABEL_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 export const EUROVOC_LABEL_CACHE_MAX_ENTRIES = 500;
 export const CONSOLIDATED_CELEX_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 export const CONSOLIDATED_CELEX_CACHE_MAX_ENTRIES = 500;
 
-// Upper bound on the consolidated versions listed per act (issue #85). The
-// list is newest first, so a cap only drops the oldest versions, which never
-// decide which one applies today. 100 is the shape verified live on
-// 2026-12-03 (Accounting Directive: 9 versions).
-export const CONSOLIDATED_VERSIONS_LIMIT = 100;
 // Consolidation dates ("-YYYYMMDD" CELEX suffix) are EU calendar dates, so
 // "today" is taken in Brussels time when deciding which version applies.
 export const CONSOLIDATION_TIME_ZONE = 'Europe/Brussels';

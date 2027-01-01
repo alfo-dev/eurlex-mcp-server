@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
 
+import { runWithSignal } from '../src/services/cancellation.js'
 import { TtlCache } from '../src/services/ttlCache.js'
 
 describe('TtlCache', () => {
@@ -89,5 +90,52 @@ describe('TtlCache', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+describe('TtlCache size and in-flight limits', () => {
+  it('keeps the fresh value when an abandoned load ignores cancellation and finishes last', async () => {
+    const cache = new TtlCache<string>(5, 1000, () => 0)
+    const reader = new AbortController()
+    let finish!: (value: string) => void
+    const oldLoad = new Promise<string>(resolve => { finish = resolve })
+    const first = runWithSignal(reader.signal, () => cache.getOrLoad('key', () => oldLoad))
+    reader.abort()
+    await expect(first).rejects.toBe(reader.signal.reason)
+
+    await expect(cache.getOrLoad('key', async () => 'fresh')).resolves.toBe('fresh')
+    finish('stale')
+    await oldLoad
+    expect(cache.get('key')).toBe('fresh')
+  })
+
+  it('accounts for replacement, eviction and expiry and skips oversized values', () => {
+    let now = 0
+    const cache = new TtlCache<string>(5, 10, () => now, { maxBytes: 5, sizeOf: s => s.length })
+    cache.set('a', '1234')
+    cache.set('a', '12')
+    now = 1
+    cache.set('b', '345')
+    cache.set('huge', '123456')
+    expect(cache.get('huge')).toBeUndefined()
+    expect(cache.get('a')).toBe('12')
+    now = 10
+    expect(cache.get('a')).toBeUndefined()
+    cache.set('c', '12')
+    expect(cache.get('b')).toBe('345')
+    cache.set('d', '123')
+    expect(cache.get('b')).toBeUndefined()
+    expect(cache.get('c')).toBe('12')
+    expect(cache.get('d')).toBe('123')
+  })
+
+  it('shares an oversized value only until the request settles', async () => {
+    const cache = new TtlCache<string>(5, 10, Date.now, { maxBytes: 1, sizeOf: s => s.length })
+    const load = vi.fn(async () => 'large')
+    const get = () => cache.getOrLoad('key', load)
+    expect(await Promise.all([get(), get()])).toEqual(['large', 'large'])
+    expect(load).toHaveBeenCalledTimes(1)
+    await get()
+    expect(load).toHaveBeenCalledTimes(2)
   })
 })

@@ -6,6 +6,11 @@ import {
 } from '../src/schemas/caseLawSchema.js'
 
 describe('caseLawSchema', () => {
+  it.each(['date_from', 'date_to'])('requires a real calendar day for %s', (field) => {
+    expect(caseLawSchema.safeParse({ [field]: '2024-02-29' }).success).toBe(true)
+    expect(caseLawSchema.safeParse({ [field]: '2024-02-30' }).success).toBe(false)
+  })
+
   it('applies defaults for court/type/language/limit', () => {
     const parsed = caseLawSchema.parse({ query: 'Schrems' })
     expect(parsed.court).toBe('any')
@@ -51,6 +56,11 @@ describe('caseLawSchema', () => {
   it('rejects a bad CELEX for celex_id / related_celex', () => {
     expect(() => caseLawSchema.parse({ celex_id: 'x' })).toThrow()
     expect(() => caseLawSchema.parse({ related_celex: '!' })).toThrow()
+  })
+
+  it.each(['E2007C0660', '32016R0679'])('accepts %s as a related act but not a sector-6 ruling', (id) => {
+    expect(() => caseLawInputSchema.parse({ celex_id: id })).toThrow(/sector-6/i)
+    expect(caseLawInputSchema.parse({ related_celex: id }).related_celex).toBe(id)
   })
 })
 

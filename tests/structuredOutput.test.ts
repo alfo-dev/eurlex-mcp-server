@@ -1,3 +1,4 @@
+import { stripHtml } from '../src/utils.js'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
@@ -13,9 +14,11 @@ const mock = vi.hoisted(() => ({
   resolveCelexId: vi.fn(),
   fetchDocument: vi.fn(),
   metadataQuery: vi.fn(),
+  judgmentQuery: vi.fn(),
+  preparatoryQuery: vi.fn(),
   effectDatesQuery: vi.fn(),
   citationsQuery: vi.fn(),
-  resolveEurovocLabel: vi.fn(),
+  resolveEurovocConcept: vi.fn(),
   eurovocQuery: vi.fn(),
   fetchConsolidated: vi.fn(),
   caseLawQuery: vi.fn(),
@@ -27,7 +30,12 @@ const mock = vi.hoisted(() => ({
 
 vi.mock('../src/services/cellarClient.js', () => ({
   CellarClient: vi.fn(),
-  sharedCellarClient: mock,
+  sharedCellarClient: {
+    ...mock,
+    fetchDocumentWithSource: async (celexId: string, ...args: unknown[]) => ({
+      celexId, content: await mock.fetchDocument(celexId, ...args),
+    }),
+  },
 }))
 
 import { createServer } from '../src/server.js'
@@ -35,6 +43,7 @@ import { searchOutputSchema } from '../src/schemas/searchSchema.js'
 import { eurovocOutputSchema } from '../src/schemas/eurovocSchema.js'
 import { fetchOutputSchema } from '../src/schemas/fetchSchema.js'
 import { metadataOutputSchema } from '../src/schemas/metadataSchema.js'
+import { preparatoryOutputSchema } from '../src/schemas/preparatorySchema.js'
 import { citationsOutputSchema } from '../src/schemas/citationsSchema.js'
 import { consolidatedOutputSchema } from '../src/schemas/consolidatedSchema.js'
 import { caseLawOutputSchema } from '../src/schemas/caseLawSchema.js'
@@ -66,8 +75,10 @@ const metadataFull: MetadataResult = {
     { date: '2018-05-25', type: 'unknown', note: null },
   ],
   date_end_of_validity: null,
+  dates_end_of_validity: [],
   in_force: true,
   date_transposition: null,
+  dates_transposition: [],
   resource_type: 'REG',
   authors: ['European Parliament', 'Council of the European Union'],
   eurovoc_concepts: ['data protection'],
@@ -90,6 +101,7 @@ const citationsFull: CitationsResult = {
   ],
   total: 1,
   counts: { cites: 1, cited_by: 0 },
+  truncated: { cites: false, cited_by: true },
 }
 
 const caseLawFull: CaseLawResult = {
@@ -141,6 +153,7 @@ const TOOL_NAMES = [
   'eurlex_fetch',
   'eurlex_metadata',
   'eurlex_citations',
+  'eurlex_preparatory',
   'eurlex_by_eurovoc',
   'eurlex_consolidated',
   'eurlex_case_law',
@@ -173,7 +186,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   // Sensible defaults; individual tests override with mockResolvedValueOnce.
   mock.resolveCelexId.mockImplementation(async (i: { celex_id?: string }) => i.celex_id ?? '32016R0679')
-  mock.fetchDocument.mockResolvedValue(STRUCTURED_XHTML)
+  mock.fetchDocument.mockResolvedValue(stripHtml(STRUCTURED_XHTML))
   mock.effectDatesQuery.mockResolvedValue(null)
 })
 
@@ -189,7 +202,7 @@ afterEach(async () => {
 })
 
 // ===========================================================================
-// outputSchema exposure — tools/list must advertise an outputSchema for all 12
+// outputSchema exposure — tools/list must advertise an outputSchema for every tool
 // ===========================================================================
 describe('outputSchema exposure (tools/list)', () => {
   it('every tool advertises an outputSchema object', async () => {
@@ -280,12 +293,43 @@ describe('structuredContent conformance', () => {
     expect(out.date_document).toBeNull()
   })
 
+  it('eurlex_metadata returns judgment references over MCP', async () => {
+    const celex_id = '62000CJ0112'
+    const details = {
+      procedure_languages: ['DEU'], advocates_general: ['Jacobs'], opinion_celex_ids: ['62000CC0112'],
+      judges_rapporteur: ['Schintgen'], court_formations: ['FULL_COURT_C'],
+      national_decisions: ['*A9* Innsbruck'], literature: [], literature_total: 0, literature_truncated: false,
+    }
+    mock.metadataQuery.mockResolvedValueOnce({ ...metadataFull, celex_id, resource_type: 'JUDG' })
+    mock.judgmentQuery.mockResolvedValueOnce(details)
+    const { client } = await connectedClient()
+    const res = await client.callTool({
+      name: 'eurlex_metadata', arguments: { celex_id, include_case_references: true },
+    })
+    expect(metadataOutputSchema.parse(res.structuredContent).case_details).toEqual(details)
+    expect(mock.judgmentQuery).toHaveBeenCalledWith(celex_id, true)
+  })
+
+  it.each([true, false])('eurlex_preparatory validates results over MCP (empty=%s)', async (empty) => {
+    const celex_id = '32016R0679'
+    const results = empty ? [] : [{
+      celex: '52012PC0011', date: '2012-01-25', type: 'PROP_REG',
+      eurlex_url: 'https://eur-lex.europa.eu/legal-content/en/TXT/?uri=CELEX:52012PC0011',
+    }]
+    const output = { celex_id, results, returned: results.length, truncated: false }
+    mock.preparatoryQuery.mockResolvedValueOnce(output)
+    const { client } = await connectedClient()
+    const res = await client.callTool({ name: 'eurlex_preparatory', arguments: { celex_id } })
+    expect(preparatoryOutputSchema.parse(res.structuredContent)).toEqual(output)
+  })
+
   it('eurlex_citations — happy: entries + counts', async () => {
     mock.citationsQuery.mockResolvedValueOnce(citationsFull)
     const { client } = await connectedClient()
     const res = await client.callTool({ name: 'eurlex_citations', arguments: { celex_id: '32016R0679' } })
     const out = citationsOutputSchema.parse(res.structuredContent)
     expect(out.counts).toEqual({ cites: 1, cited_by: 0 })
+    expect(out.truncated).toEqual({ cites: false, cited_by: true })
   })
 
   it('eurlex_citations — edge: empty citations with zeroed counts', async () => {
@@ -294,6 +338,7 @@ describe('structuredContent conformance', () => {
       citations: [],
       total: 0,
       counts: { cites: 0, cited_by: 0 },
+      truncated: { cites: false, cited_by: false },
     }
     mock.citationsQuery.mockResolvedValueOnce(empty)
     const { client } = await connectedClient()
@@ -303,16 +348,18 @@ describe('structuredContent conformance', () => {
   })
 
   it('eurlex_by_eurovoc — happy: results + total', async () => {
-    mock.resolveEurovocLabel.mockResolvedValueOnce('http://eurovoc.europa.eu/4424')
+    const concept = { uri: 'http://eurovoc.europa.eu/5181', label: 'data protection', match: 'exact' }
+    mock.resolveEurovocConcept.mockResolvedValueOnce(concept)
     mock.eurovocQuery.mockResolvedValueOnce([searchHit])
     const { client } = await connectedClient()
     const res = await client.callTool({ name: 'eurlex_by_eurovoc', arguments: { concept: 'data protection' } })
     const out = eurovocOutputSchema.parse(res.structuredContent)
+    expect(out.concept).toEqual(concept)
     expect(out.total).toBe(1)
   })
 
   it('eurlex_by_eurovoc — edge: unresolved concept carries {results:[],total:0}', async () => {
-    mock.resolveEurovocLabel.mockResolvedValueOnce(null)
+    mock.resolveEurovocConcept.mockResolvedValueOnce(null)
     const { client } = await connectedClient()
     const res = await client.callTool({ name: 'eurlex_by_eurovoc', arguments: { concept: 'no such concept' } })
     expect(res.structuredContent).toEqual({ results: [], total: 0 })
@@ -347,7 +394,7 @@ describe('structuredContent conformance', () => {
       arguments: { celex_id: '32015L2366', format: 'plain', date: '2020-03-01' },
     })
     const out = consolidatedOutputSchema.parse(res.structuredContent)
-    expect(mock.fetchConsolidated).toHaveBeenCalledWith('dir', 2015, 2366, 'ENG', '2020-03-01')
+    expect(mock.fetchConsolidated).toHaveBeenCalledWith('dir', 2015, 2366, 'ENG', '2020-03-01', 'plain')
     expect(out.as_of_date).toBe('2020-03-01')
     expect(out.upcoming_consolidation_date).toBe('2024-04-08')
   })
@@ -391,6 +438,16 @@ describe('structuredContent conformance', () => {
     expect(out.total_found).toBe(1)
   })
 
+  it('eurlex_transposition — preserves the page and explicitly signals an unknown total', async () => {
+    mock.transpositionQuery.mockResolvedValueOnce({ ...transpositionFull, total_found: null })
+    const { client } = await connectedClient()
+    const res = await client.callTool({ name: 'eurlex_transposition', arguments: { celex_id: '32022L2555' } })
+    const out = transpositionOutputSchema.parse(res.structuredContent)
+    expect(out.total_found).toBeNull()
+    expect(out.returned).toBe(1)
+    expect(JSON.stringify(res.content)).toMatch(/unknown/i)
+  })
+
   it('eurlex_transposition — edge: empty results', async () => {
     const empty: TranspositionResult = { celex_id: '32022L2555', results: [], returned: 0, total_found: 0 }
     mock.transpositionQuery.mockResolvedValueOnce(empty)
@@ -401,7 +458,7 @@ describe('structuredContent conformance', () => {
   })
 
   it('eurlex_structure — happy: outline with offsets', async () => {
-    mock.fetchDocument.mockResolvedValueOnce(STRUCTURED_XHTML)
+    mock.fetchDocument.mockResolvedValueOnce(stripHtml(STRUCTURED_XHTML))
     const { client } = await connectedClient()
     const res = await client.callTool({ name: 'eurlex_structure', arguments: { celex_id: '32024R1689', language: 'ENG' } })
     const out = structureOutputSchema.parse(res.structuredContent)
@@ -410,7 +467,7 @@ describe('structuredContent conformance', () => {
   })
 
   it('eurlex_structure — edge: structureless document has a note and empty outline', async () => {
-    mock.fetchDocument.mockResolvedValueOnce('<html><body><p>An unstructured decision.</p></body></html>')
+    mock.fetchDocument.mockResolvedValueOnce('An unstructured decision.')
     const { client } = await connectedClient()
     const res = await client.callTool({ name: 'eurlex_structure', arguments: { celex_id: '32024D0001', language: 'ENG' } })
     const out = structureOutputSchema.parse(res.structuredContent)
@@ -518,7 +575,7 @@ describe('structuredContent conformance', () => {
       '<html><body>' +
       Array.from({ length: 350 }, (_, i) => `<p class="oj-ti-art">Article ${i + 1}</p>`).join('\n') +
       '</body></html>'
-    mock.fetchDocument.mockResolvedValueOnce(manyHeadings)
+    mock.fetchDocument.mockResolvedValueOnce(stripHtml(manyHeadings))
     const { client } = await connectedClient()
     const res = await client.callTool({ name: 'eurlex_structure', arguments: { celex_id: '32024R1689', language: 'ENG' } })
     const out = structureOutputSchema.parse(res.structuredContent)
