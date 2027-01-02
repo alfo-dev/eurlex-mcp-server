@@ -15,14 +15,14 @@ export const fetchSchema = z
       .regex(DOCUMENT_CELEX_REGEX)
       .optional()
       .describe(
-        'CELEX identifier, e.g. "32024R1689" (AI Act), or the CELEX of a consolidated version, e.g. "02016R0679-20160504" (the consolidated_celex returned by eurlex_consolidated). Provide exactly one of celex_id, eli, or oj_ref.',
+        'CELEX identifier, e.g. "32024R1689" (AI Act), "E2007C0660" (EFTA), "62024TJ0414_EXT" (General Court extract), or the CELEX of a consolidated version, e.g. "02016R0679-20160504" (the consolidated_celex returned by eurlex_consolidated). Provide exactly one of celex_id, eli, or oj_ref.',
       ),
     eli: z
       .string()
       .min(1)
       .optional()
       .describe(
-        'European Legislation Identifier (ELI), short or full form, e.g. "reg/2016/679" or "http://data.europa.eu/eli/reg/2016/679/oj" (GDPR). A dated ELI such as "http://data.europa.eu/eli/dir/2015/2366/2025-01-17" names a consolidated version and resolves only when the date is exactly that version\'s consolidation date. Resolved to a CELEX ID via Cellar. Provide exactly one of celex_id, eli, or oj_ref.',
+        'European Legislation Identifier (ELI), including EUR-Lex /eli/ links, e.g. "reg/2016/679" or "http://data.europa.eu/eli/reg/2016/679/oj" (GDPR). A dated ELI such as "http://data.europa.eu/eli/dir/2015/2366/2025-01-17" names a consolidated version and resolves only when the date is exactly that version\'s consolidation date. Resolved to a CELEX ID via Cellar. Provide exactly one of celex_id, eli, or oj_ref.',
       ),
     oj_ref: z
       .string()
@@ -37,7 +37,9 @@ export const fetchSchema = z
     format: z
       .enum(['xhtml', 'plain'])
       .default('xhtml')
-      .describe('Output format: xhtml=structured XHTML, plain=text with XHTML tags stripped'),
+      .describe(
+        'Use plain for text without tags. xhtml returns original markup. Multipart results contain separate documents joined by a blank line.',
+      ),
     max_chars: z
       .number()
       .int()
@@ -56,13 +58,7 @@ export const fetchSchema = z
 
 export type FetchInput = z.infer<typeof fetchSchema>;
 
-/**
- * Enforces "exactly one of celex_id / eli / oj_ref". Like consolidatedInputSchema,
- * this is an object-level invariant that `server.tool(fetchSchema.shape)` cannot
- * express — the SDK registers only the per-field shape and strips whole-object
- * refinements. The handler (tools/fetch.ts) re-validates input against this refined
- * schema via an explicit `.parse()` call to actually enforce the XOR.
- */
+/** Require exactly one of celex_id, eli and oj_ref. */
 export const fetchInputSchema = fetchSchema.superRefine((data, ctx) => {
   const provided = [data.celex_id, data.eli, data.oj_ref].filter((v) => v !== undefined);
   if (provided.length === 0) {
@@ -93,4 +89,5 @@ export const fetchOutputSchema = z.object({
     .nullable()
     .describe('Offset to request next, or null when there is no more content'),
   source_url: z.string().describe('Cellar REST URL of the fetched resource'),
+  note: z.string().optional().describe('Identifies a known extract and its original CELEX'),
 });

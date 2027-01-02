@@ -34,11 +34,12 @@ export const caseLawSchema = z
       .max(500)
       .optional()
       .describe(
-        'Title/party substring (e.g. "Schrems") or CJEU case number (e.g. "C-131/12", "T-548/25", "26/62"). Standalone case numbers resolve directly to substantive ruling CELEX IDs (judgments, orders, AG opinions/views; omitting procedural notices when rulings exist) with automatic fallback to title search (e.g. for a later number in a joined case or a pending case). Title matches are contiguous, case-insensitive, and hyphen-insensitive; CJEU titles begin with a boilerplate prefix ("Judgment of the Court …"), so party names appear after it.',
+        'Title/party substring (e.g. "Schrems") or CJEU case number (e.g. "C-131/12", "T-548/25", "26/62"). Standalone case numbers resolve directly to substantive ruling CELEX IDs (judgments, orders, AG opinions/views; omitting procedural notices when rulings exist) with automatic title search when no judgment carries the number itself (e.g. a later number in a joined case or a pending case). Title matches are contiguous, case-insensitive, and hyphen-insensitive; CJEU titles begin with a boilerplate prefix ("Judgment of the Court …"), so party names appear after it.',
       ),
     celex_id: z
       .string()
       .regex(CELEX_REGEX)
+      .startsWith('6', 'Provide the sector-6 CELEX of a CJEU ruling. Use related_celex for an act.')
       .optional()
       .describe(
         'Sector-6 CELEX identifier of a specific ruling, e.g. "62012CJ0131" (Google Spain).',
@@ -79,31 +80,17 @@ export const caseLawSchema = z
       'Language of the title, as a Cellar 3-letter code (any of the 24 official EU languages, e.g. DEU, ENG, FRA, POL, SPA). A ruling with no title in this language yields no result.',
     ),
     limit: z.number().int().min(1).max(50).default(10).describe('Maximum number of results'),
-    date_from: z
-      .string()
-      .regex(/^\d{4}-\d{2}-\d{2}$/)
+    date_from: z.iso
+      .date()
       .optional()
       .describe('Filter from this judgment date onward, format YYYY-MM-DD'),
-    date_to: z
-      .string()
-      .regex(/^\d{4}-\d{2}-\d{2}$/)
-      .optional()
-      .describe('Filter up to this judgment date, format YYYY-MM-DD'),
+    date_to: z.iso.date().optional().describe('Filter up to this judgment date, format YYYY-MM-DD'),
   })
   .strict();
 
 export type CaseLawInput = z.infer<typeof caseLawSchema>;
 
-/**
- * Enforces "at least one of query / celex_id / ecli / related_celex". Like
- * metadataInputSchema, this is an object-level invariant that
- * `server.tool(caseLawSchema.shape)` cannot express — the SDK registers only the
- * per-field shape and strips whole-object refinements. The handler
- * (tools/caseLaw.ts) re-validates input against this refined schema via an
- * explicit `.parse()` call to actually enforce the rule. Unlike the fetch/metadata
- * XOR, the four primary inputs here MAY be combined (e.g. query + related_celex),
- * so only the "at least one" lower bound is enforced.
- */
+/** Require at least one search input. Multiple filters may be combined. */
 export const caseLawInputSchema = caseLawSchema.superRefine((data, ctx) => {
   const provided = [data.query, data.celex_id, data.ecli, data.related_celex].filter(
     (v) => v !== undefined,
@@ -181,4 +168,8 @@ export const caseLawOutputSchema = z.object({
     .boolean()
     .optional()
     .describe('Only with provision: true if a row cap was reached and matches may be missing'),
+  note: z
+    .string()
+    .optional()
+    .describe('Set when the results may lack a joined judgment because its lookup failed'),
 });

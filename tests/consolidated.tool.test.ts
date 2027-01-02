@@ -6,6 +6,7 @@ vi.mock('../src/services/cellarClient.js', () => ({
   sharedCellarClient: { fetchConsolidated: mockFetchConsolidated },
 }))
 
+import { consolidatedOutputSchema } from '../src/schemas/consolidatedSchema.js'
 import { handleEurlexConsolidated } from '../src/tools/consolidated.js'
 import type { ConsolidatedResult } from '../src/types.js'
 
@@ -41,41 +42,18 @@ describe('handleEurlexConsolidated()', () => {
     expect(parsed.eli_url).toContain('/deu/xhtml')
   })
 
-  it('CO8b – plain format strips script and style tags completely', async () => {
-    mockFetchConsolidated.mockResolvedValueOnce(
-      mockResult('<html><script>if (a > b) { alert("x") }</script><p>Hello</p><style>.foo > .bar { color: red }</style></html>')
-    )
+  it('requests plain text and preserves literal angle brackets and entities', async () => {
+    const text = 'Compare <example> &amp; other text'
+    mockFetchConsolidated.mockResolvedValueOnce(mockResult(text))
     const result = await handleEurlexConsolidated({
-      doc_type: 'reg',
-      year: 2024,
-      number: 1689,
+      celex_id: '32024R1689',
       language: 'DEU',
       format: 'plain',
       max_chars: 20000,
       offset: 0,
     })
-    const parsed = JSON.parse(result.content[0].text)
-    expect(parsed.content).not.toContain('alert')
-    expect(parsed.content).not.toContain('color')
-    expect(parsed.content).toContain('Hello')
-  })
-
-  it('CO8 – strips HTML in plain format', async () => {
-    mockFetchConsolidated.mockResolvedValueOnce(mockResult('<html><body><p>Text</p></body></html>'))
-
-    const result = await handleEurlexConsolidated({
-      doc_type: 'reg',
-      year: 2024,
-      number: 1689,
-      language: 'DEU',
-      format: 'plain',
-      max_chars: 20000,
-      offset: 0,
-    })
-
-    const parsed = JSON.parse(result.content[0].text)
-    expect(parsed.content).not.toContain('<')
-    expect(parsed.content).toContain('Text')
+    expect(mockFetchConsolidated).toHaveBeenCalledWith('reg', 2024, 1689, 'DEU', undefined, 'plain')
+    expect(result.structuredContent?.content).toBe(text)
   })
 
   it('CO9b – total_chars reports original length when truncated', async () => {
@@ -244,7 +222,7 @@ describe('handleEurlexConsolidated()', () => {
     })
 
     expect(result.isError).toBe(true)
-    expect(mockFetchConsolidated).toHaveBeenCalledWith('reg', 2024, 9999, 'DEU', undefined)
+    expect(mockFetchConsolidated).toHaveBeenCalledWith('reg', 2024, 9999, 'DEU', undefined, 'xhtml')
   })
 
   it('CO-SCHEMA – rejects unknown doc_type via Zod schema validation', async () => {
@@ -280,7 +258,7 @@ describe('handleEurlexConsolidated() — celex_id input', () => {
       offset: 0,
     })
 
-    expect(mockFetchConsolidated).toHaveBeenCalledWith('reg', 2016, 679, 'DEU', undefined)
+    expect(mockFetchConsolidated).toHaveBeenCalledWith('reg', 2016, 679, 'DEU', undefined, 'xhtml')
     const parsed = JSON.parse(result.content[0].text)
     expect(parsed.doc_type).toBe('reg')
     expect(parsed.year).toBe(2016)
@@ -298,7 +276,7 @@ describe('handleEurlexConsolidated() — celex_id input', () => {
       offset: 0,
     })
 
-    expect(mockFetchConsolidated).toHaveBeenCalledWith('dir', 2022, 2555, 'DEU', undefined)
+    expect(mockFetchConsolidated).toHaveBeenCalledWith('dir', 2022, 2555, 'DEU', undefined, 'xhtml')
   })
 
   it('CO-CX3 – derives doc_type=dec from a "D" CELEX', async () => {
@@ -312,7 +290,7 @@ describe('handleEurlexConsolidated() — celex_id input', () => {
       offset: 0,
     })
 
-    expect(mockFetchConsolidated).toHaveBeenCalledWith('dec', 2020, 1234, 'DEU', undefined)
+    expect(mockFetchConsolidated).toHaveBeenCalledWith('dec', 2020, 1234, 'DEU', undefined, 'xhtml')
   })
 
   it('CO-CX4 – rejects a non-sector-3 CELEX with a clear error, without calling fetchConsolidated', async () => {
@@ -396,7 +374,7 @@ describe('handleEurlexConsolidated() – upcoming consolidation (issue #85)', ()
 
   it('CO-UP1 – upcoming_consolidation_date is parsed from the upcoming consolidated CELEX', async () => {
     mockFetchConsolidated.mockResolvedValueOnce({
-      content: '<p>Content</p>',
+      content: 'Content',
       eliUrl: 'http://data.europa.eu/eli/dir/2013/34',
       consolidatedCelex: '02013L0034-20260318',
       upcomingConsolidatedCelex: '02013L0034-20270130',
@@ -413,7 +391,7 @@ describe('handleEurlexConsolidated() – upcoming consolidation (issue #85)', ()
 
   it('CO-UP2 – upcoming_consolidation_date is null when no future consolidation exists', async () => {
     mockFetchConsolidated.mockResolvedValueOnce({
-      content: '<p>Content</p>',
+      content: 'Content',
       eliUrl: 'http://data.europa.eu/eli/dir/2013/34',
       consolidatedCelex: '02013L0034-20260318',
       upcomingConsolidatedCelex: null,
@@ -436,7 +414,7 @@ describe('handleEurlexConsolidated() – as-of date (issue #86)', () => {
 
   it('CO-AD1 – passes date to fetchConsolidated and reports as_of_date', async () => {
     mockFetchConsolidated.mockResolvedValueOnce({
-      content: '<p>Content</p>',
+      content: 'Content',
       eliUrl: 'http://data.europa.eu/eli/dir/2015/2366',
       consolidatedCelex: '02015L2366-20151223',
       upcomingConsolidatedCelex: '02015L2366-20240408',
@@ -445,7 +423,7 @@ describe('handleEurlexConsolidated() – as-of date (issue #86)', () => {
 
     const result = await handleEurlexConsolidated({ ...input, date: '2020-03-01' })
 
-    expect(mockFetchConsolidated).toHaveBeenCalledWith('dir', 2015, 2366, 'ENG', '2020-03-01')
+    expect(mockFetchConsolidated).toHaveBeenCalledWith('dir', 2015, 2366, 'ENG', '2020-03-01', 'plain')
     expect(result.structuredContent).toMatchObject({
       as_of_date: '2020-03-01',
       consolidated_celex: '02015L2366-20151223',
@@ -456,7 +434,7 @@ describe('handleEurlexConsolidated() – as-of date (issue #86)', () => {
 
   it('CO-AD2 – without date, fetchConsolidated gets undefined and as_of_date is today', async () => {
     mockFetchConsolidated.mockResolvedValueOnce({
-      content: '<p>Content</p>',
+      content: 'Content',
       eliUrl: 'http://data.europa.eu/eli/dir/2015/2366',
       consolidatedCelex: '02015L2366-20250117',
       upcomingConsolidatedCelex: null,
@@ -465,7 +443,7 @@ describe('handleEurlexConsolidated() – as-of date (issue #86)', () => {
 
     const result = await handleEurlexConsolidated(input)
 
-    expect(mockFetchConsolidated).toHaveBeenCalledWith('dir', 2015, 2366, 'ENG', undefined)
+    expect(mockFetchConsolidated).toHaveBeenCalledWith('dir', 2015, 2366, 'ENG', undefined, 'plain')
     expect(result.structuredContent).toMatchObject({ as_of_date: '2026-12-04' })
   })
 
@@ -474,5 +452,27 @@ describe('handleEurlexConsolidated() – as-of date (issue #86)', () => {
 
     expect(result.isError).toBe(true)
     expect(mockFetchConsolidated).not.toHaveBeenCalled()
+  })
+})
+
+describe('handleEurlexConsolidated() – version without a stored ELI (audit A09)', () => {
+  it('returns eli_url null, keeps the CELEX and conforms to the output schema', async () => {
+    mockFetchConsolidated.mockResolvedValueOnce({
+      content: 'text',
+      eliUrl: null,
+      consolidatedCelex: '02015R2447-20260701',
+      upcomingConsolidatedCelex: null,
+      asOf: '2026-12-30',
+    })
+    const result = await handleEurlexConsolidated({
+      celex_id: '32015R2447',
+      language: 'ENG',
+      format: 'plain',
+      max_chars: 1000,
+      offset: 0,
+    })
+    const output = consolidatedOutputSchema.parse(result.structuredContent)
+    expect(output.eli_url).toBeNull()
+    expect(output.consolidated_celex).toBe('02015R2447-20260701')
   })
 })
